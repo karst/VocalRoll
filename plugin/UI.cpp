@@ -23,7 +23,7 @@ class VocalRollUI : public UI {
     static constexpr float kTop = 78, kRuler = 22, kKeys = 64, kFoot = 26;
     struct Button { float x, w; };
     Button bSend{12, 90}, bAuto{108, 80}, bFl{194, 124}, bSnap{640, 112}, bGhosts{758, 92};
-    Button bVoice{12, 250}, bOpen{268, 104}, bUst{378, 96}, bVsqx{480, 104}, bVibrato{590, 104}; // second row
+    Button bVoice{12, 196}, bOpen{214, 104}, bUst{324, 96}, bVsqx{426, 104}, bVibrato{536, 104}, bGet{646, 104}; // second row
     Button toolButton(int i) const { return {330.f + i * 50, 49}; }
     static constexpr double kAutoDelay = 0.15; // seconds from an edit to FL
     static constexpr float kCardW = 520, kCardH = 212;
@@ -61,7 +61,7 @@ class VocalRollUI : public UI {
     bool dialogOpen = false;
     struct Installed { std::string folder, name; };
     std::vector<Installed> installed; // voices unpacked from a ZIP earlier
-    bool voiceMenu = false, updateMenu = false;
+    bool voiceMenu = false, updateMenu = false, handMenu = false; // handMenu: how to copy from FL yourself
     vr::Updater::Info update;
     vr::Song song;             // opened, waiting for the user to choose a track
     int editing = -1;          // the note whose lyric is being typed
@@ -72,6 +72,9 @@ class VocalRollUI : public UI {
     bool japanese = false;     // font available
     enum Phase { Idle, Arming, Sending } phase = Idle;
     double editedAt = 0;
+    int strangers = 0;         // see Core::heard
+    bool clipboardWanted = false; // waiting for "Copy to MIDI clipboard"
+    unsigned clipboardWas = 0;
     bool paused = false; // after a failed send, wait for the next edit
     // FL destroys this window every time it is closed, so what must last for the
     // whole FL session is static.
@@ -128,6 +131,10 @@ protected:
             paused = false;
             editedAt = now();
             repaint();
+        } else if (i == kRequest && phase == Arming && iv == 0 && clipboardWanted) {
+            phase = Idle; // closed without copying
+            clipboardWanted = false;
+            say("Nothing was copied, so nothing changed.");
         } else if (i == kRequest && phase == Arming && iv == 0) {
             phase = Idle; // the helper saw FL's piano roll close
             arming = false;
@@ -210,10 +217,44 @@ protected:
         setParam(kRequest, 1); // the helper resets this when it is done
         say("Sending...");
     }
+    // FL's pattern -> VocalRoll
+    void readFl() {
+        if (phase != Idle) return;
+        if (!armed) return readByHand();
+        if (!sender.canBegin()) return;
+        if (!vr::writeScript(vr::readScript())) return say("Couldn't write the script into FL's settings folder.", true);
+        phase = Sending;
+        sender.begin(pattern, vr::Notes(), true);
+        setParam(kRequest, 1);
+        say("Reading the pattern...");
+    }
+    void readByHand() { handMenu = true; repaint(); }
+    void waitForClipboard() {
+        clipboardWanted = true;
+        clipboardWas = vr::clipboardNumber();
+        phase = Arming;
+        setParam(kRequest, 2);
+        say("In FL's piano roll menu (top left arrow): File > Copy to MIDI clipboard. VocalRoll does the rest.");
+    }
+    void takeFromFl(const std::vector<vr::FlNote>& fl) {
+        const vr::Notes mine = cur();
+        const vr::Notes now = vr::merge(mine, fl, [this](int key, int id, int len) { return sender.lyricElsewhere(key, id, len); });
+        // FL has these notes, so VocalRoll may replace them later on.
+        vr::Notes& o = owned[pattern];
+        o.insert(o.end(), now.begin(), now.end());
+        vr::tidy(o);
+        setState("owned", vr::serialize(owned).c_str());
+        cur() = now;
+        edited();
+        core.strangers = 0;
+        strangers = 0;
+        say("Got " + std::to_string(now.size()) + " notes from FL. Ctrl+Z brings back what you had.");
+    }
     void openFl() {
         if (phase == Arming) { // second press: leave this mode
             phase = Idle;
             arming = false;
+            clipboardWanted = false;
             setParam(kRequest, 0);
             return say("Cancelled.");
         }
@@ -246,11 +287,27 @@ protected:
             ghostNotes = sender.ghosts(pattern);
             repaint();
         }
+        if (strangers != core.strangers) {
+            strangers = core.strangers;
+            repaint();
+        }
+        if (clipboardWanted && vr::clipboardNumber() != clipboardWas) {
+            clipboardWas = vr::clipboardNumber();
+            std::vector<unsigned char> midi;
+            std::vector<vr::FlNote> fl;
+            if (vr::midiFromClipboard(midi) && vr::parseMidi(midi, fl)) {
+                sender.log("clipboard: " + std::to_string(fl.size()) + " notes");
+                clipboardWanted = false;
+                phase = Idle;
+                setParam(kRequest, 0);
+                takeFromFl(fl);
+            }
+        }
         if (phase == Sending && !sender.isBusy()) {
             phase = Idle;
             setParam(kRequest, 0); // the helper can close FL's piano roll now
             const vr::Sender::Result res = sender.takeResult();
-            paused = res != vr::Sender::Sent && res != vr::Sender::None;
+            paused = res != vr::Sender::Sent && res != vr::Sender::None && res != vr::Sender::Read;
             char b[96];
             switch (res) {
             case vr::Sender::Sent: {
@@ -264,6 +321,8 @@ protected:
                 say("The helper script didn't answer. Check that it is enabled in FL's MIDI settings.", true); break;
             case vr::Sender::NotPressed:
                 say("FL wasn't in front, so nothing was sent. Press Send again.", true); break;
+            case vr::Sender::Read: takeFromFl(sender.takeNotes()); break;
+            case vr::Sender::NothingRead: say("FL didn't hand over the notes by itself."); readByHand(); break;
             case vr::Sender::None: break;
             }
         } else if (autoSend && phase == Idle && drag == None && !card && editing < 0 && !listOpen() && !paused && t - editedAt > kAutoDelay) {
@@ -331,7 +390,11 @@ protected:
     struct Row { std::string text, side; };
     std::vector<Row> rows() const {
         std::vector<Row> out;
-        if (updateMenu) {
+        if (handMenu) {
+            out.push_back({"1.  FL's piano roll opens. Click the small arrow at its top left.", ""});
+            out.push_back({"2.  Choose File > Copy to MIDI clipboard. Your notes then appear here.", ""});
+            out.push_back({"Open FL's piano roll", ""});
+        } else if (updateMenu) {
             out.push_back({"Restart FL Studio now (FL asks you to save first)", ""});
             if (!update.needsRestart) out.push_back({"Later: it starts when you save and reopen your project", ""});
             else out.push_back({"Later: it starts the next time you open FL", ""});
@@ -345,9 +408,13 @@ protected:
         }
         return out;
     }
-    bool listOpen() const { return voiceMenu || updateMenu || !song.tracks.empty(); }
-    void closeList() { voiceMenu = updateMenu = false; song = vr::Song(); repaint(); }
+    bool listOpen() const { return voiceMenu || updateMenu || handMenu || !song.tracks.empty(); }
+    void closeList() { voiceMenu = updateMenu = handMenu = false; song = vr::Song(); repaint(); }
     void chooseRow(int i) {
+        if (handMenu) {
+            if (i == 2) { handMenu = false; waitForClipboard(); }
+            return;
+        }
         if (updateMenu) {
             updateMenu = false;
             if (i == 0 && !vr::restartFl()) say("Couldn't restart FL. Close it and start it again yourself.", true);
@@ -535,6 +602,7 @@ protected:
             else if (in(bOpen, x)) picking = vr::PickSong;
             else if (in(bUst, x)) picking = vr::SaveUst;
             else if (in(bVsqx, x)) picking = vr::SaveVsqx;
+            else if (in(bGet, x)) readFl();
             else if (in(bVibrato, x)) {
                 voice.vibrato = !voice.vibrato;
                 core.voice.setVibrato(voice.vibrato);
@@ -868,12 +936,13 @@ protected:
         const float x = cardX(), y = kTop + 12;
         rect(0, 0, getWidth(), getHeight(), Color(16, 21, 24, 0.6f));
         rect(x, y, kCardW, 66 + list.size() * 26, Color(48, 57, 63), 6);
-        label(x + 24, y + 28, updateMenu ? ("VocalRoll " + update.version + " is ready").c_str() : voiceMenu ? "Who should sing?" : "Which track do you want in this pattern?", Color(232, 237, 239), 16);
+        label(x + 24, y + 28, handMenu ? "Get the notes from FL" : updateMenu ? ("VocalRoll " + update.version + " is ready").c_str() : voiceMenu ? "Who should sing?" : "Which track do you want in this pattern?", Color(232, 237, 239), 16);
         for (int i = 0; i < int(list.size()); ++i) {
             const bool hot = mouseX >= x && mouseX < x + kCardW && mouseY >= rowY(i) && mouseY < rowY(i) + 26;
             const bool now = voiceMenu && i < int(installed.size()) && installed[i].folder == voice.folder;
-            if (hot || now) rect(x + 12, rowY(i), kCardW - 24, 25, hot ? Color(70, 122, 110) : Color(62, 72, 79), 4);
-            words(x + 24, rowY(i) + 13, list[i].text, Color(232, 237, 239));
+            if (handMenu && i == 2) rect(x + 12, rowY(i), kCardW - 24, 25, Color(232, 126, 58), 4);
+            else if ((hot && !handMenu) || now) rect(x + 12, rowY(i), kCardW - 24, 25, hot ? Color(70, 122, 110) : Color(62, 72, 79), 4);
+            words(x + 24, rowY(i) + 13, list[i].text, handMenu && i == 2 ? Color(24, 20, 16) : Color(232, 237, 239));
             label(x + kCardW - 24, rowY(i) + 13, list[i].side.c_str(), Color(178, 190, 196), 12, ALIGN_RIGHT | ALIGN_MIDDLE);
         }
     }
@@ -1010,8 +1079,9 @@ protected:
         button(bUst, "Save .ust", false, false, 42);
         button(bVsqx, "Save .vsqx", false, false, 42);
         button(bVibrato, voice.vibrato ? "Vibrato: on" : "Vibrato: off", voice.vibrato, false, 42);
+        button(bGet, "Get from FL", false, strangers > 0 && !unsent(), 42);
         save();
-        scissor(702, 42, W - 702, 28);
+        scissor(756, 42, W - 756, 28);
         words(W - 14, 56, voiceLine(), !voice.error.empty() || !voice.missing.empty() ? Color(244, 170, 110) : dim, 12, ALIGN_RIGHT | ALIGN_MIDDLE);
         restore();
         std::snprintf(b, sizeof b, "Pattern %d", pattern);
@@ -1019,9 +1089,10 @@ protected:
 
         rect(0, gb, W, kFoot, Color(30, 37, 41));
         const bool notYet = phase == Idle && !warn && unsent();
-        label(12, gb + kFoot / 2, !notYet ? status.c_str() : armed ? "Not in the pattern yet."
+        const bool foreign = strangers > 0 && phase == Idle && !warn && !unsent();
+        label(12, gb + kFoot / 2, foreign ? "FL's pattern has notes that aren't in VocalRoll. Press \"Get from FL\"." : !notYet ? status.c_str() : armed ? "Not in the pattern yet."
               : "Not in the pattern yet. Press \"Connect to FL\" first.",
-              warn || notYet ? Color(244, 170, 110) : dim, 12);
+              warn || notYet || foreign ? Color(244, 170, 110) : dim, 12);
         const bool offer = update.state == vr::Updater::Available || update.state == vr::Updater::Ready;
         rect(updateX(), gb, W - updateX(), kFoot, offer ? Color(232, 126, 58) : Color(30, 37, 41));
         label(updateX() + 95, gb + kFoot / 2, updateText().c_str(), offer ? Color(24, 20, 16) : dim, 12, ALIGN_CENTER | ALIGN_MIDDLE);

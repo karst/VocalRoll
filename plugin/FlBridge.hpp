@@ -186,6 +186,70 @@ public:
     }
 };
 
+// The dialog of readScript(): hidden and closed as soon as its title is read.
+struct TitleSearch { HWND found; std::wstring* text; };
+inline BOOL CALLBACK titleWindow(HWND h, LPARAM p) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    wchar_t head[8] = L"";
+    InternalGetWindowText(h, head, 8);
+    if (wcsncmp(head, L"VRDATA", 6) != 0) return TRUE;
+    TitleSearch* const s = reinterpret_cast<TitleSearch*>(p);
+    s->text->resize(262144);
+    s->text->resize(size_t(std::max(0, InternalGetWindowText(h, &(*s->text)[0], 262144))));
+    s->found = h;
+    return FALSE;
+}
+inline BOOL CALLBACK titleTop(HWND h, LPARAM p) {
+    if (!titleWindow(h, p)) return FALSE;
+    EnumChildWindows(h, titleWindow, p);
+    return reinterpret_cast<TitleSearch*>(p)->found == nullptr;
+}
+inline bool takeTitle(std::string& out) {
+    std::wstring text;
+    TitleSearch s = {nullptr, &text};
+    EnumWindows(titleTop, reinterpret_cast<LPARAM>(&s));
+    if (!s.found) return false;
+    SetWindowRgn(s.found, CreateRectRgn(0, 0, 0, 0), TRUE);
+    out.clear();
+    for (wchar_t c : text) out += c < 128 ? char(c) : '?';
+    for (int i = 0; i < 20 && IsWindow(s.found) && IsWindowVisible(s.found); ++i) { PostMessageW(s.found, WM_CLOSE, 0, 0); Sleep(50); }
+    if (IsWindow(s.found)) SetWindowRgn(s.found, nullptr, TRUE); // if it won't close, let the user do it
+    return true;
+}
+// For the log, when that didn't work: which windows did FL show?
+inline BOOL CALLBACK listWindow(HWND h, LPARAM p) {
+    DWORD pid = 0;
+    wchar_t c[48] = L"", t[48] = L"";
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(h)) return TRUE;
+    GetClassNameW(h, c, 48);
+    InternalGetWindowText(h, t, 48);
+    std::string& out = *reinterpret_cast<std::string*>(p);
+    out += " [";
+    for (const wchar_t* q = c; *q; ++q) out += *q < 128 ? char(*q) : '?';
+    out += ": ";
+    for (const wchar_t* q = t; *q; ++q) out += *q < 128 ? char(*q) : '?';
+    out += "]";
+    return out.size() < 1500;
+}
+inline std::string visibleWindows() { std::string s; EnumWindows(listWindow, reinterpret_cast<LPARAM>(&s)); return s; }
+
+// "Copy to MIDI clipboard" of FL's piano roll.
+inline unsigned clipboardNumber() { return GetClipboardSequenceNumber(); }
+inline bool midiFromClipboard(std::vector<unsigned char>& out) {
+    static const UINT format = RegisterClipboardFormatW(L"Standard MIDI File");
+    if (!IsClipboardFormatAvailable(format) || !OpenClipboard(nullptr)) return false;
+    if (const HANDLE h = GetClipboardData(format)) {
+        const unsigned char* const p = static_cast<const unsigned char*>(GlobalLock(h));
+        if (p) out.assign(p, p + GlobalSize(h));
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+    return !out.empty();
+}
+
 // Shortcuts and focus changes would clash with a held key or mouse button.
 inline bool userIsBusy() {
     for (int k : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_SHIFT, VK_CONTROL, VK_MENU})
@@ -423,9 +487,21 @@ inline bool writeScript(const std::string& text) {
 inline void writeLog(const std::string& text) {
     if (FILE* f = std::fopen("/tmp/VocalRoll log.txt", "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
 }
-inline bool rollVisible() { return false; }
+inline bool rollVisible() { return std::getenv("VR_ROLL") != nullptr; }
 struct Veil { void on() {} void off() {} std::string describe() { return ""; } };
 struct FocusKeeper { void save() {} void giveBack() {} };
+inline bool takeTitle(std::string& out) { // the tests put a title in a file
+    FILE* const f = std::fopen("/tmp/vr-title", "r");
+    if (!f) return false;
+    char b[4096];
+    out.assign(b, std::fread(b, 1, sizeof b, f));
+    std::fclose(f);
+    std::remove("/tmp/vr-title");
+    return true;
+}
+inline std::string visibleWindows() { return ""; }
+inline unsigned clipboardNumber() { return 0; }
+inline bool midiFromClipboard(std::vector<unsigned char>&) { return false; }
 inline bool userIsBusy() { return false; }
 inline std::string pressRunLastScript(bool& ok) { ok = true; return "test: shortcut pressed"; }
 class Worker {

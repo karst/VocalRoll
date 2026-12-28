@@ -18,6 +18,14 @@ int main() {
         s.helperSays(0); s.begin(2, {}); settle(s);
         assert(s.takeResult() == Sender::NoAnswer && s.getSent()[2].size() == 1);
     }
+    {   // reading a pattern back
+        const auto title = [](const char* t) { FILE* f = std::fopen("/tmp/vr-title", "w"); std::fputs(t, f); std::fclose(f); };
+        Sender s; title("VRDATA 96 1 96,48,60,10 END");
+        s.begin(4, {}, true); s.helperSays(1); settle(s);
+        assert(s.takeResult() == Sender::Read && s.takeNotes().size() == 1 && s.takeNotes()[0].start == 1 && s.getSent().empty());
+        s.helperSays(0); title("VRDATA 96 2 96,48,60,10"); s.begin(4, {}, true); s.helperSays(1); settle(s);
+        assert(s.takeResult() == Sender::NothingRead && s.takeNotes().empty());
+    }
     {   // ghosts come from the other instances only, and vanish with them
         Sender a; a.share({{1, {{0, 96, 60}}}});
         { Sender b; b.share({{1, {{0, 96, 72}}}, {2, {{0, 96, 80}}}});

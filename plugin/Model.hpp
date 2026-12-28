@@ -258,4 +258,103 @@ inline bool slice(Notes& ns, int i, int at) {
     return true;
 }
 
+// ---- FL -> VocalRoll. FL scripts have no way to hand data out, except that a
+// dialog they open has a title. This script puts the notes there; the plugin
+// reads the title and closes the dialog again (see FlBridge.hpp).
+struct FlNote { double start, len; int key, velocity; }; // in beats; velocity 0..127
+
+inline std::string readScript() {
+    return "# Script.Name = \"VocalRoll Apply\"\n"
+           "# Script.Category = \"VocalRoll\"\n"
+           "# Written by the VocalRoll plugin to read this pattern. Do not edit.\n"
+           R"PY(import flpianoroll as flp
+
+score = flp.score
+parts = ["VRDATA", str(score.PPQ), str(score.noteCount)]
+for i in range(score.noteCount):
+    n = score.getNote(i)
+    parts.append("%d,%d,%d,%d" % (n.time, n.length, n.number, round(n.velocity * 128)))
+parts.append("END")
+form = flp.ScriptDialog(" ".join(parts), "VocalRoll is reading this pattern. You can close this window.")
+form.Execute()
+)PY";
+}
+// False if the text isn't complete.
+inline bool parseTitle(const std::string& t, std::vector<FlNote>& out) {
+    int ppq = 0, count = -1, used = 0;
+    out.clear();
+    if (std::sscanf(t.c_str(), "VRDATA %d %d%n", &ppq, &count, &used) != 2 || ppq < 1 || count < 0) return false;
+    const char* p = t.c_str() + used;
+    int a, b, k, v;
+    while (std::sscanf(p, " %d,%d,%d,%d%n", &a, &b, &k, &v, &used) == 4) {
+        const FlNote n = {double(a) / ppq, double(b) / ppq, k, std::min(127, v)};
+        out.push_back(n);
+        p += used;
+    }
+    return std::strcmp(p, " END") == 0 && int(out.size()) == count;
+}
+
+// The same notes as a Standard MIDI File, which is what FL's "Copy to MIDI
+// clipboard" makes. All tracks and channels together.
+inline bool parseMidi(const std::vector<unsigned char>& d, std::vector<FlNote>& out) {
+    const auto be = [&](size_t i, int n) { unsigned v = 0; while (n--) v = v << 8 | (i < d.size() ? d[i] : 0), ++i; return v; };
+    out.clear();
+    if (d.size() < 14 || std::memcmp(&d[0], "MThd", 4)) return false;
+    const unsigned ppq = be(12, 2);
+    if (!ppq || (ppq & 0x8000)) return false;
+    for (size_t i = 8 + be(4, 4); i + 8 <= d.size();) {
+        const size_t size = std::min(size_t(be(i + 4, 4)), d.size() - i - 8), end = i + 8 + size;
+        if (!std::memcmp(&d[i], "MTrk", 4)) {
+            struct Held { unsigned at; int velocity; };
+            std::map<int, std::vector<Held>> held;
+            unsigned time = 0, status = 0;
+            const auto length = [&](size_t& p) { unsigned v = 0; for (int k = 0; k < 4 && p < end; ++k) { const unsigned c = d[p++]; v = v << 7 | (c & 127); if (c < 128) break; } return v; };
+            for (size_t p = i + 8; p < end;) {
+                time += length(p);
+                if (p >= end) break;
+                if (d[p] & 0x80) status = d[p++];
+                if (status == 0xFF) { ++p; const unsigned n = length(p); p += n; continue; }
+                if (status == 0xF0 || status == 0xF7) { const unsigned n = length(p); p += n; continue; }
+                const int type = status >> 4, n = type == 12 || type == 13 ? 1 : 2;
+                if (type < 8 || p + n > end) break;
+                const int a = d[p] & 127, b = n > 1 ? d[p + 1] & 127 : 0, id = (status & 15) << 8 | a;
+                p += n;
+                if (type == 9 && b) { const Held h = {time, b}; held[id].push_back(h); }
+                else if ((type == 8 || type == 9) && !held[id].empty()) {
+                    const Held h = held[id].front();
+                    held[id].erase(held[id].begin());
+                    const FlNote f = {double(h.at) / ppq, double(time - h.at) / ppq, a, h.velocity};
+                    if (time > h.at) out.push_back(f);
+                }
+            }
+        }
+        i = end;
+    }
+    return true;
+}
+
+// What the pattern should hold after reading it from FL. FL decides where the
+// notes are; lyrics come from the note with the same id, or else from the one in
+// the same place. `lyricOf` may know notes copied from another VocalRoll.
+template <class Lookup> Notes merge(const Notes& mine, const std::vector<FlNote>& fl, Lookup lyricOf) {
+    Notes out;
+    std::vector<char> used(mine.size(), 0);
+    for (const FlNote& f : fl) {
+        Note n(std::max(0, int(f.start * kPPQ + 0.5)), std::max(1, int(f.len * kPPQ + 0.5)), std::max(0, std::min(127, f.key)));
+        const int id = idFromVelocity(f.velocity);
+        int best = -1;
+        for (int pass = 0; pass < 3 && best < 0; ++pass)
+            for (int i = 0; i < int(mine.size()) && best < 0; ++i) {
+                const Note& m = mine[i];
+                if (used[i]) continue;
+                if (pass == 0 ? m.id == id && m.samePlace(n) : pass == 1 ? m.start == n.start && m.key == n.key : m.id == id && m.key == n.key && m.len == n.len) best = i;
+            }
+        if (best >= 0) { used[best] = 1; n.lyric = mine[best].lyric; n.id = mine[best].id; }
+        else n.lyric = lyricOf(n.key, id, n.len);
+        out.push_back(n);
+    }
+    tidy(out);
+    return out;
+}
+
 } // namespace vr

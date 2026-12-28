@@ -123,6 +123,7 @@ protected:
             if (ev[i].size != 3) continue;
             const int st = ev[i].data[0] & 0xF0, key = ev[i].data[1], velocity = ev[i].data[2], at = int(ev[i].frame);
             const bool live = (ev[i].data[0] & 0x0F) == kWindowChannel;
+            if (st == 0x90 && velocity && !live) core.heard(key, vr::idFromVelocity(velocity));
             if (st == 0x90 && velocity) play(key, vr::idFromVelocity(velocity), at, live);
             else if (st == 0x80 || st == 0x90) stop(key, at, live);
             else if (st == 0xB0 && (key == 120 || key == 123)) {

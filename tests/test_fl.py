@@ -102,6 +102,19 @@ class HelperTest(unittest.TestCase):
         self.req(1); self.tick(0.1); self.fl.kinds[1] = "Sytrus"; self.tick(2)
         self.assertEqual(self.h.mode, 0)
 
+class ReadTest(unittest.TestCase):
+    def test_read_script_puts_notes_in_the_title(self):
+        src = subprocess.check_output(["/tmp/model_test", "read", "read"], text=True)
+        N = types.SimpleNamespace; notes = [N(time=0, length=960, number=60, velocity=10/128), N(time=960, length=480, number=62, velocity=0.8)]
+        titles = []
+        class Dialog:
+            def __init__(self, title, text): titles.append(title)
+            def Execute(self): return False
+        flp = types.ModuleType("flpianoroll"); flp.ScriptDialog = Dialog
+        flp.score = N(PPQ=960, noteCount=2, getNote=lambda i: notes[i])
+        sys.modules["flpianoroll"] = flp; exec(compile(src, "s", "exec"), {})
+        self.assertEqual(titles, ["VRDATA 960 2 0,960,60,10 960,480,62,102 END"])
+
 class ScriptTest(unittest.TestCase):
     def run_script(self, existing, ppq=96, arg=""):
         src = subprocess.check_output(["/tmp/model_test", arg], text=True)

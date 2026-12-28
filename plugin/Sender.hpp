@@ -12,7 +12,7 @@ namespace vr {
 
 class Sender {
 public:
-    enum Result { None, Sent, WrongChannel, NoAnswer, NotPressed };
+    enum Result { None, Sent, WrongChannel, NoAnswer, NotPressed, Read, NothingRead };
 
     Sender() : worker(run, this) {
         std::lock_guard<std::mutex> l(all().mutex);
@@ -72,8 +72,11 @@ public:
     static int ghostVersion() { return all().version; }
 
     // From the window. `notes` go to FL pattern `pattern`.
-    void begin(int pattern, const Notes& notes) {
+    // With `read`, the script on disk is readScript() and the notes come back.
+    void begin(int pattern, const Notes& notes, bool read = false) {
         std::lock_guard<std::mutex> l(mutex);
+        reading = read;
+        fromFl.clear();
         pendingPattern = pattern;
         pending = notes;
         ready = 0;
@@ -92,6 +95,15 @@ public:
     bool isBusy() const { return busy; }
     Result takeResult() { return Result(result.exchange(None)); }
 
+    std::vector<FlNote> takeNotes() { std::lock_guard<std::mutex> l(mutex); return fromFl; }
+    // A lyric from another VocalRoll, for notes that were copied from its pattern.
+    std::string lyricElsewhere(int key, int id, int len) const {
+        std::lock_guard<std::mutex> l(all().mutex);
+        for (const Sender* s : all().list)
+            if (s != this) for (const auto& p : s->shared) for (const Note& n : p.second)
+                if (n.key == key && n.id == id && n.len == len) return n.lyric;
+        return "a";
+    }
     Patterns getSent() { std::lock_guard<std::mutex> l(mutex); return sent; }
     void setSent(const Patterns& p) { std::lock_guard<std::mutex> l(mutex); sent = p; }
     void log(const std::string& line) {
@@ -120,6 +132,8 @@ private:
     Patterns sent;
     Notes pending;
     int pendingPattern = 1;
+    std::atomic<bool> reading{false};
+    std::vector<FlNote> fromFl;
     std::string text;
     std::atomic<int> ready{0}, result{None};
     std::atomic<bool> busy{false}, closing{false}, stop{false};
@@ -156,6 +170,19 @@ private:
         if (answer == 2) { log("send: piano roll is on another channel"); return WrongChannel; }
         bool ok = false;
         const std::string how = pressRunLastScript(ok) + veil.describe();
+        if (reading) {
+            std::string title;
+            std::vector<FlNote> notes;
+            bool got = false;
+            for (int w = 0; ok && w < 1500 && !stop && !(got = takeTitle(title)); w += 15) sleepMs(15);
+            const bool good = got && parseTitle(title, notes);
+            log("read: pattern " + std::to_string(pendingPattern) + ", " + how + (good ? ", got " + std::to_string(notes.size()) + " notes"
+                : got ? ", incomplete: " + title.substr(0, 60) : ", nothing came back. Windows:" + visibleWindows()));
+            if (!good) return ok ? NothingRead : NotPressed;
+            std::lock_guard<std::mutex> l(mutex);
+            fromFl = notes;
+            return Read;
+        }
         sleepMs(80); // let FL run the script before its piano roll closes
         std::lock_guard<std::mutex> l(mutex);
         log("send: pattern " + std::to_string(pendingPattern) + ", " + std::to_string(pending.size()) + " notes, "
