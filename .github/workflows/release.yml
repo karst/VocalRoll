@@ -1,0 +1,66 @@
+name: Release
+# Every push: builds, to see that it works.
+# "Run workflow" (Actions > Release): builds and publishes the version in
+# plugin/Version.h. Every VocalRoll then offers it as an update.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: What is new?
+        required: true
+        default: Improvements and fixes.
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64-posix nsis zip
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix || true
+      - name: DPF
+        run: |
+          git init -q DPF && cd DPF
+          git fetch -q --depth 1 https://github.com/DISTRHO/DPF b2db699be0a10fb06690313ac5e097bfb4fe5d66
+          git checkout -q FETCH_HEAD
+          git submodule update -q --init --depth 1
+      - name: Tests
+        run: |
+          g++ -std=c++14 tests/model_test.cpp -o /tmp/model_test
+          python3 tests/test_fl.py
+          g++ -std=gnu++11 -IDPF tests/songs_test.cpp -o /tmp/songs_test && /tmp/songs_test
+          g++ -std=gnu++11 -IDPF tests/singer_test.cpp -o /tmp/singer_test && /tmp/singer_test
+      - name: Build
+        run: ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VocalRoll
+          path: |
+            out/VocalRoll-Setup.exe
+            out/VocalRoll-update.zip
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: VocalRoll
+          path: out
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          VERSION=$(sed -n 's/^#define VR_VERSION "\(.*\)"$/\1/p' plugin/Version.h)
+          gh release create "v$VERSION" out/VocalRoll-Setup.exe out/VocalRoll-update.zip --target "$GITHUB_SHA" --title "VocalRoll $VERSION" --notes "$NOTES"
