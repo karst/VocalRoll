@@ -21,4 +21,4 @@ Needs `g++-mingw-w64-x86-64`, `nsis`, and DPF with its submodule cloned to `DPF/
 ## License
 
 VocalRoll is under the MIT license, see `LICENSE`. DPF, which it is built with, is
-under the ISC license, see `DPF-LICENSE.txt`.
+under the ISC license, see `third-party/DPF.txt`.
