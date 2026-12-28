@@ -9,6 +9,10 @@ playlist. FL Studio itself is not modified.
 - `installer/` – NSIS installer
 - `tests/` – tests that run without FL Studio
 
+It sings with UTAU voicebanks (Japanese CV and VCV), opens `.ust`, `.vsqx` and
+`.vpr` songs, and saves patterns as `.ust` or Vocaloid 3 `.vsqx`. Vocaloid's own
+voices only work in Yamaha's software.
+
 ## Building (Linux, for Windows)
 
 Needs `g++-mingw-w64-x86-64`, `nsis`, and DPF with its submodule cloned to `DPF/`

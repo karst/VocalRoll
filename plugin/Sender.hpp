@@ -45,8 +45,8 @@ public:
         return out;
     }
     // Scrubbing also plays the ghosts, each through its own channel. `tick` < 0
-    // silences them. The value is the note's start + 1, so that two notes of the
-    // same pitch in a row are heard as two.
+    // silences them. The value is the note's id + 1: two notes of the same pitch
+    // in a row have different ids, so they are heard as two.
     void scrubGhosts(int pattern, int tick) {
         std::lock_guard<std::mutex> l(all().mutex);
         for (Sender* s : all().list) {
@@ -55,17 +55,17 @@ public:
             const auto it = s->shared.find(pattern);
             if (tick >= 0 && it != s->shared.end())
                 for (const Note& n : it->second)
-                    if (tick >= n.start && tick < n.start + n.len) want[n.key] = n.start + 1;
+                    if (tick >= n.start && tick < n.start + n.len) want[n.key] = n.id + 1;
             for (int k = 0; k < 128; ++k) s->remote[k] = want[k];
         }
     }
-    // Audio thread: calls on(key)/off(key) for whatever scrubGhosts changed.
+    // Audio thread: calls on(key, id)/off(key) for whatever scrubGhosts changed.
     template <class On, class Off> void playRemote(On on, Off off) {
         for (int k = 0; k < 128; ++k) {
             const int want = remote[k];
             if (want == remoteNow[k]) continue;
             if (remoteNow[k]) off(k);
-            if (want) on(k);
+            if (want) on(k, want - 1);
             remoteNow[k] = want;
         }
     }

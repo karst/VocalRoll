@@ -31,6 +31,7 @@ public:
         if (f.empty()) { info.name.clear(); info.error.clear(); info.sounds = 0; info.missing.clear(); }
     }
     void setVibrato(bool on) { std::lock_guard<std::mutex> l(mutex); info.vibrato = on; ++version; }
+    double tempo() const { return bpm; }
     Info getInfo() { std::lock_guard<std::mutex> l(mutex); return info; }
 
     // ---- audio thread

@@ -9,7 +9,7 @@ OutFile "${OUT}"
 RequestExecutionLevel admin
 InstallDir "$PROGRAMFILES64\VocalRoll"
 ShowInstDetails nevershow
-BrandingText "VocalRoll 0.5.2"
+BrandingText "VocalRoll 0.6"
 
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VocalRoll"
 !define LOOPMIDI "$PROGRAMFILES32\Tobias Erichsen\loopMIDI\loopMIDI.exe"
@@ -78,10 +78,10 @@ Section
   SetOutPath "$Settings\Piano roll scripts"
   File "/oname=VocalRoll Apply.pyscript" "${STUB}"
   SetOutPath "$INSTDIR"
-  File "../../ref/DPF/LICENSE"
+  File "/oname=LICENSE" "../DPF-LICENSE.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "${UNKEY}" "DisplayName" "VocalRoll (rough test)"
-  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "0.5.2"
+  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "0.6"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKLM "${UNKEY}" "FLSettings" "$Settings"
   WriteRegDWORD HKLM "${UNKEY}" "NoModify" 1

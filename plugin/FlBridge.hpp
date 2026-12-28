@@ -8,6 +8,7 @@
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#include <commdlg.h>
 #include <shlobj.h>
 
 namespace vr {
@@ -280,10 +281,52 @@ public:
     }
 };
 inline void sleepMs(int ms) { Sleep(DWORD(ms)); }
+
+enum Pick { PickNothing, PickSong, PickFolder, SaveUst, SaveVsqx };
+// Windows' own file windows. Returns "" if the user cancels.
+inline std::string pickFile(Pick what, uintptr_t window) {
+    const HWND owner = GetAncestor(reinterpret_cast<HWND>(window), GA_ROOT);
+    wchar_t path[2048] = L"";
+    bool ok = false;
+    if (what == PickFolder) {
+        BROWSEINFOW b = {};
+        b.hwndOwner = owner;
+        b.lpszTitle = L"Choose the folder of a UTAU voicebank (the one with oto.ini or character.txt in it)";
+        b.ulFlags = BIF_RETURNONLYFSDIRS | BIF_USENEWUI | BIF_NONEWFOLDERBUTTON;
+        if (PIDLIST_ABSOLUTE const id = SHBrowseForFolderW(&b)) {
+            ok = SHGetPathFromIDListW(id, path);
+            CoTaskMemFree(id);
+        }
+    } else {
+        OPENFILENAMEW o = {};
+        o.lStructSize = sizeof o;
+        o.hwndOwner = owner;
+        o.lpstrFile = path;
+        o.nMaxFile = 2048;
+        o.lpstrFilter = what == PickSong ? L"UTAU and Vocaloid songs\0*.ust;*.vsqx;*.vpr\0" : what == SaveUst ? L"UTAU song\0*.ust\0" : L"Vocaloid 3 song\0*.vsqx\0";
+        o.lpstrDefExt = what == SaveUst ? L"ust" : what == SaveVsqx ? L"vsqx" : nullptr;
+        o.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST | (what == PickSong ? OFN_FILEMUSTEXIST : OFN_OVERWRITEPROMPT);
+        ok = what == PickSong ? GetOpenFileNameW(&o) : GetSaveFileNameW(&o);
+    }
+    if (!ok) return "";
+    std::string s(WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr, nullptr), 0);
+    WideCharToMultiByte(CP_UTF8, 0, path, -1, &s[0], int(s.size()), nullptr, nullptr);
+    s.resize(s.size() - 1);
+    return s;
+}
+// A font with Japanese characters; every Windows version has one of these.
+inline std::vector<std::string> japaneseFonts() {
+    char dir[MAX_PATH] = "C:\\Windows";
+    GetWindowsDirectoryA(dir, MAX_PATH);
+    std::vector<std::string> out;
+    for (const char* f : {"YuGothM.ttc", "meiryo.ttc", "msgothic.ttc", "YuGothic.ttf"}) out.push_back(std::string(dir) + "\\Fonts\\" + f);
+    return out;
+}
 } // namespace vr
 #else
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 namespace vr { // stand-ins so the window can be tested on Linux
 inline bool writeScript(const std::string& text) {
@@ -308,5 +351,12 @@ public:
     void join() { if (t.joinable()) t.join(); }
 };
 inline void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+enum Pick { PickNothing, PickSong, PickFolder, SaveUst, SaveVsqx };
+inline std::string pickFile(Pick what, unsigned long) { // the tests answer through the environment
+    static const char* const names[] = {"", "VR_SONG", "VR_FOLDER", "VR_UST", "VR_VSQX"};
+    const char* const v = std::getenv(names[what]);
+    return v ? v : "";
+}
+inline std::vector<std::string> japaneseFonts() { return {"/usr/share/fonts/truetype/vlgothic/VL-Gothic-Regular.ttf"}; }
 } // namespace vr
 #endif

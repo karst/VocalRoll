@@ -16,10 +16,11 @@
 #define DISTRHO_PLUGIN_WANT_FULL_STATE 1
 #define DISTRHO_PLUGIN_WANT_TIMEPOS    1
 #define DISTRHO_PLUGIN_WANT_DIRECT_ACCESS 1
+#define DISTRHO_PLUGIN_WANT_LATENCY    1
 #define DISTRHO_UI_USE_NANOVG          1
 #define DISTRHO_UI_USER_RESIZABLE      1
 #define DISTRHO_UI_DEFAULT_WIDTH       1000
-#define DISTRHO_UI_DEFAULT_HEIGHT      560
+#define DISTRHO_UI_DEFAULT_HEIGHT      600
 
 // The helper script finds these by name, so keep them in step with
 // fl/device_VocalRoll.py.

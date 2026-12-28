@@ -1,12 +1,13 @@
 #include "DistrhoUI.hpp"
-#include "Sender.hpp"
+#include "Core.hpp"
+#include "Songs.hpp"
 #include <chrono>
 #include <cmath>
 #include <ctime>
 
 START_NAMESPACE_DISTRHO
 
-vr::Sender& senderOf(void* plugin); // Plugin.cpp
+vr::Core& coreOf(void* plugin); // Plugin.cpp
 
 static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -18,9 +19,10 @@ static const struct { const char* name; int ticks; } kSnaps[] = {
 static const int kSnapCount = 9;
 
 class VocalRollUI : public UI {
-    static constexpr float kTop = 44, kRuler = 22, kKeys = 64, kFoot = 26;
+    static constexpr float kTop = 78, kRuler = 22, kKeys = 64, kFoot = 26;
     struct Button { float x, w; };
     Button bSend{12, 90}, bAuto{108, 80}, bFl{194, 124}, bSnap{640, 112}, bGhosts{758, 92};
+    Button bVoice{12, 250}, bOpen{268, 104}, bUst{378, 96}, bVsqx{480, 104}, bVibrato{590, 104}; // second row
     Button toolButton(int i) const { return {330.f + i * 50, 49}; }
     static constexpr double kAutoDelay = 0.15; // seconds from an edit to FL
     static constexpr float kCardW = 520, kCardH = 212;
@@ -50,7 +52,19 @@ class VocalRollUI : public UI {
     uint lastKey = 0, lastKeyMod = 0;
     double lastKeyAt = 0;
 
+    vr::Core& core;
     vr::Sender& sender;
+    vr::Voice::Info voice;     // a copy, refreshed a few times per second
+    double voiceAt = 0;
+    vr::Pick picking = vr::PickNothing;
+    bool dialogOpen = false;
+    vr::Song song;             // opened, waiting for the user to choose a track
+    int editing = -1;          // the note whose lyric is being typed
+    std::string typed;
+    uint lastChar = 0;
+    double lastCharAt = 0, clickAt = 0;
+    int clickNote = -1;
+    bool japanese = false;     // font available
     enum Phase { Idle, Arming, Sending } phase = Idle;
     double editedAt = 0;
     bool paused = false; // after a failed send, wait for the next edit
@@ -58,13 +72,15 @@ class VocalRollUI : public UI {
     // whole FL session is static.
     static bool armed, arming, cardClosed, autoSend;
     bool card = false; // the "connect to FL" instructions
-    std::string status = "Left click draws, right click erases, Ctrl+drag selects, Shift+drag copies.";
+    std::string status = "Double-click a note to type its lyric. Tab goes to the next note.";
     bool warn = false;
 
 public:
-    VocalRollUI() : UI(DISTRHO_UI_DEFAULT_WIDTH, DISTRHO_UI_DEFAULT_HEIGHT), sender(senderOf(getPluginInstancePointer())) {
+    VocalRollUI() : UI(DISTRHO_UI_DEFAULT_WIDTH, DISTRHO_UI_DEFAULT_HEIGHT), core(coreOf(getPluginInstancePointer())), sender(core.sender) {
         loadSharedResources();
-        setGeometryConstraints(920, 360, false);
+        for (const std::string& f : vr::japaneseFonts())
+            if (createFontFromFile("japanese", f.c_str()) >= 0) { japanese = true; break; }
+        setGeometryConstraints(1000, 400, false);
         if (arming) { // the helper reopened this window after FL's piano roll closed
             arming = false;
             armed = true;
@@ -96,6 +112,7 @@ protected:
         if (i == kPattern && iv >= 1 && iv != pattern) {
             stopPreview();
             stopScrub();
+            finishLyric(false);
             drag = None;
             pattern = iv;
             before = cur();
@@ -116,8 +133,9 @@ protected:
         }
     }
     void stateChanged(const char* key, const char* value) override {
-        if (std::strcmp(key, "sent") == 0) return;
-        (std::strcmp(key, "notes") == 0 ? patterns : owned) = vr::parse(value);
+        if (std::strcmp(key, "notes") == 0) patterns = vr::parse(value);
+        else if (std::strcmp(key, "owned") == 0) owned = vr::parse(value);
+        else return;
         before = cur();
         repaint();
     }
@@ -125,15 +143,21 @@ protected:
     // ---- sending notes to FL
     void edited() {
         vr::tidy(cur());
-        if (cur() == before) return repaint();
+        if (sameNotes(cur(), before)) return repaint();
         undo.push_back({pattern, before});
         if (undo.size() > 200) undo.erase(undo.begin());
         redo.clear();
         commit();
     }
+    static bool sameNotes(const vr::Notes& a, const vr::Notes& b) { // lyrics too
+        if (!(a == b)) return false;
+        for (size_t i = 0; i < a.size(); ++i) if (a[i].lyric != b[i].lyric) return false;
+        return true;
+    }
     void commit() {
+        vr::assignIds(patterns, pattern);
         before = cur();
-        sender.share(patterns);
+        core.setNotes(patterns);
         setState("notes", vr::serialize(patterns).c_str());
         paused = false;
         editedAt = now();
@@ -192,7 +216,16 @@ protected:
         say("In FL's piano roll: Tools > Scripting > VocalRoll > VocalRoll Apply. Then close the piano roll.");
     }
     void uiIdle() override {
+        if (dialogOpen) return; // the file window keeps FL running, and this too
         const double t = now();
+        if (t - voiceAt > 0.2) {
+            voiceAt = t;
+            voice = core.voice.getInfo();
+            if (editing >= 0) repaint(); // blinking caret
+            const std::string line = voiceLine();
+            if (line != voiceShown) { voiceShown = line; sender.log("voice: " + voice.name + " - " + line); repaint(); }
+        }
+        if (picking != vr::PickNothing) return pick();
         if (ghostsSeen != vr::Sender::ghostVersion()) {
             ghostsSeen = vr::Sender::ghostVersion();
             ghostNotes = sender.ghosts(pattern);
@@ -218,12 +251,110 @@ protected:
                 say("FL wasn't in front, so nothing was sent. Press Send again.", true); break;
             case vr::Sender::None: break;
             }
-        } else if (autoSend && phase == Idle && drag == None && !card && !paused && t - editedAt > kAutoDelay) {
+        } else if (autoSend && phase == Idle && drag == None && !card && editing < 0 && song.tracks.empty() && !paused && t - editedAt > kAutoDelay) {
             editedAt = t;
             if (!unsent() || vr::userIsBusy()) return;
             if (armed) send();
             else if (!cardClosed) { card = true; repaint(); }
         }
+    }
+
+    // ---- voicebank and files
+    std::string voiceShown;
+    std::string voiceLine() const {
+        if (voice.loading) return "Loading voicebank...";
+        if (!voice.error.empty()) return voice.error;
+        if (voice.folder.empty()) return "No voicebank: notes play as a plain tone";
+        if (voice.waiting) return "Singing " + std::to_string(voice.waiting) + " notes...";
+        if (!voice.missing.empty()) {
+            std::string s = "Not in this voicebank:";
+            int n = 0;
+            for (const std::string& m : voice.missing) { if (++n > 5) { s += " ..."; break; } s += " " + m; }
+            return s;
+        }
+        return std::to_string(voice.sounds) + " sounds, ready";
+    }
+    void pick() {
+        const vr::Pick what = picking;
+        picking = vr::PickNothing;
+        dialogOpen = true;
+        const std::string path = vr::pickFile(what, getWindow().getNativeWindowHandle());
+        dialogOpen = false;
+        if (path.empty()) return;
+        const double bpm = 120;
+        if (what == vr::PickFolder) {
+            core.voice.setFolder(path);
+            setState("voice", path.c_str());
+        } else if (what == vr::PickSong) {
+            song = vr::readSong(path);
+            if (!song.error.empty()) { say(song.error, true); song = vr::Song(); }
+            else if (song.tracks.size() == 1) useTrack(0);
+        } else {
+            const size_t a = path.find_last_of("/\\") + 1, b = path.find_last_of('.');
+            const std::string name = path.substr(a, b == std::string::npos || b < a ? b : b - a);
+            const double tempo = core.voice.tempo() > 0 ? core.voice.tempo() : bpm;
+            const bool ok = vr::saveFile(path, what == vr::SaveUst ? vr::writeUst(cur(), tempo) : vr::writeVsqx(cur(), tempo, name));
+            say(ok ? "Saved pattern " + std::to_string(pattern) + " as " + path.substr(a) : "Couldn't save that file.", !ok);
+        }
+        repaint();
+    }
+    void useTrack(int i) {
+        const vr::Notes ns = song.tracks[i].notes;
+        const double bpm = song.bpm;
+        song = vr::Song();
+        cur() = ns;
+        edited();
+        scrollX = 0;
+        int hi = 0;
+        for (const vr::Note& n : ns) hi = std::max(hi, n.key);
+        scrollY = (127 - hi - 4) * rowH;
+        clampScroll();
+        char b[120];
+        const double fl = core.voice.tempo();
+        if (bpm > 0 && std::abs(bpm - fl) > 0.05) std::snprintf(b, sizeof b, "Opened %d notes. The song's tempo is %.2f; FL is at %.2f.", int(ns.size()), bpm, fl);
+        else std::snprintf(b, sizeof b, "Opened %d notes.", int(ns.size()));
+        say(b);
+    }
+
+    // ---- lyrics
+    void editLyric(int i) {
+        stopPreview();
+        drag = None;
+        editing = i;
+        typed = cur()[i].lyric;
+        fresh = true;
+        const vr::Note& n = cur()[i]; // into view
+        if (xOf(n.start) < kKeys || xOf(n.start) > getWidth() - 60) scrollX = std::max(0.f, n.start * pxTick - 120);
+        clampScroll();
+        repaint();
+    }
+    bool fresh = false; // nothing typed yet: the first letter replaces the old lyric
+    // Several syllables fill the following notes. `step`: go on to the next (1) or previous (-1) note.
+    void finishLyric(bool keep, int step = 0) {
+        if (editing < 0) return;
+        int i = editing;
+        editing = -1;
+        if (keep && !fresh) {
+            const std::vector<std::string> parts = vr::splitLyrics(typed);
+            for (size_t k = 0; k < parts.size() && i < int(cur().size()); ++k) { if (k) ++i; if (i < int(cur().size())) cur()[i].lyric = parts[k]; }
+            i = std::min(i, int(cur().size()) - 1);
+            const vr::Note at = cur()[i];
+            edited();
+            for (int k = 0; k < int(cur().size()); ++k) if (cur()[k].samePlace(at)) i = k;
+        }
+        if (step && i + step >= 0 && i + step < int(cur().size())) editLyric(i + step);
+        repaint();
+    }
+    bool onCharacterInput(const CharacterInputEvent& e) override {
+        if (editing < 0 || e.character < 32 || e.character == 127 || (e.mod & kModifierControl)) return editing >= 0;
+        const double t = now();
+        if (e.character == lastChar && t - lastCharAt < 0.012) return true; // see onKeyboard
+        lastChar = e.character; lastCharAt = t;
+        if (fresh) typed.clear();
+        fresh = false;
+        typed += e.string;
+        repaint();
+        return true;
     }
 
     // ---- geometry
@@ -264,11 +395,11 @@ protected:
     void preview(int key) {
         if (key == previewKey) return;
         stopPreview();
-        sendNote(0, uint8_t(key), 100);
+        sendNote(kWindowChannel, uint8_t(key), 127); // no note yet: the plain tone
         previewKey = key;
     }
     void stopPreview() {
-        if (previewKey >= 0) sendNote(0, uint8_t(previewKey), 0);
+        if (previewKey >= 0) sendNote(kWindowChannel, uint8_t(previewKey), 0);
         previewKey = -1;
     }
     bool in(const Button& b, double x) const { return x >= b.x && x < b.x + b.w; }
@@ -298,15 +429,15 @@ protected:
         for (const vr::Note& n : cur())
             if (t >= n.start && t < n.start + n.len) now.push_back(n);
         const auto has = [](const vr::Notes& ns, const vr::Note& n) { return std::find(ns.begin(), ns.end(), n) != ns.end(); };
-        for (const vr::Note& n : scrubbed) if (!has(now, n)) sendNote(0, uint8_t(n.key), 0);
-        for (const vr::Note& n : now) if (!has(scrubbed, n)) sendNote(0, uint8_t(n.key), 100);
+        for (const vr::Note& n : scrubbed) if (!has(now, n)) sendNote(kWindowChannel, uint8_t(n.key), 0);
+        for (const vr::Note& n : now) if (!has(scrubbed, n)) sendNote(kWindowChannel, uint8_t(n.key), uint8_t(n.id ? n.id * 2 : 127));
         scrubbed = now;
         scrubTick = t;
         if (showGhosts) sender.scrubGhosts(pattern, t);
         repaint();
     }
     void stopScrub() {
-        for (const vr::Note& n : scrubbed) sendNote(0, uint8_t(n.key), 0);
+        for (const vr::Note& n : scrubbed) sendNote(kWindowChannel, uint8_t(n.key), 0);
         scrubbed.clear();
         if (scrubTick >= 0) sender.scrubGhosts(pattern, -1);
         scrubTick = -1;
@@ -325,6 +456,19 @@ protected:
 
     void toolbar(const MouseEvent& e) {
         const double x = e.pos.getX();
+        if (e.pos.getY() >= 42) { // second row
+            if (e.button != kMouseButtonLeft) return;
+            if (in(bVoice, x)) picking = vr::PickFolder;
+            else if (in(bOpen, x)) picking = vr::PickSong;
+            else if (in(bUst, x)) picking = vr::SaveUst;
+            else if (in(bVsqx, x)) picking = vr::SaveVsqx;
+            else if (in(bVibrato, x)) {
+                voice.vibrato = !voice.vibrato;
+                core.voice.setVibrato(voice.vibrato);
+                setState("options", voice.vibrato ? "vibrato=1" : "vibrato=0");
+            }
+            return repaint();
+        }
         if (in(bSnap, x)) { // right click goes back
             snap = (snap + (e.button == kMouseButtonRight ? kSnapCount - 1 : 1)) % kSnapCount;
             return repaint();
@@ -359,7 +503,14 @@ protected:
             else if (y >= by && y < by + 32 && x >= cx + 236 && x < cx + 336) { card = false; cardClosed = true; repaint(); }
             return true;
         }
-        if (y < kTop) { if (y >= 8 && y <= 36) toolbar(e); return true; }
+        if (!song.tracks.empty()) { // choosing a track
+            const int i = int(std::floor((y - trackY(0)) / 26));
+            if (x >= cardX() && x < cardX() + kCardW && i >= 0 && i < shownTracks()) useTrack(i);
+            else { song = vr::Song(); repaint(); }
+            return true;
+        }
+        if (editing >= 0) finishLyric(true);
+        if (y < kTop) { if ((y >= 8 && y <= 36) || (y >= 42 && y <= 70)) toolbar(e); return true; }
         downX = mouseX = x; downY = mouseY = y;
         const bool ctrl = e.mod & kModifierControl, shift = e.mod & kModifierShift;
         if (e.button == kMouseButtonMiddle || (e.button == kMouseButtonRight && shift)) {
@@ -388,6 +539,9 @@ protected:
             return true;
         }
         if (tool == Slice) { startDrag(Slicing, -1); sliceAt(y, e.mod); return true; }
+        const bool again = i >= 0 && i == clickNote && now() - clickAt < 0.35 && !shift;
+        clickNote = i; clickAt = now();
+        if (again && tool != Paint) { editLyric(i); return true; } // double click
         if (i >= 0) {
             if (shift && !onEdge(i, x)) { // drag away a copy; the originals stay put
                 const bool group = cur()[i].sel;
@@ -397,7 +551,7 @@ protected:
                     vr::Note& n = cur()[k];
                     if (group ? n.sel : k == i) {
                         if (k == i) idx = int(copies.size());
-                        copies.push_back(vr::Note(n.start, n.len, n.key, group));
+                        copies.push_back(vr::Note(n.start, n.len, n.key, group, n.lyric));
                         n.sel = false;
                     }
                 }
@@ -527,10 +681,10 @@ protected:
         for (const vr::Note& n : clipboard) from = std::min(from, n.start);
         const int left = tickAt(kKeys), right = tickAt(getWidth());
         const int by = from >= left && from < right ? 0 : (left + 383) / 384 * 384 - from / 384 * 384;
-        for (vr::Note n : clipboard) { n.start += by; n.sel = true; cur().push_back(n); }
+        for (vr::Note n : clipboard) { n.start += by; n.sel = true; n.id = 0; cur().push_back(n); }
     }
     bool onKeyboard(const KeyboardEvent& e) override {
-        if (!e.press) return false;
+        if (!e.press) return editing >= 0;
         uint k = e.key;
         if (k >= 'A' && k <= 'Z') k += 32;
         const uint mod = e.mod & (kModifierShift | kModifierControl | kModifierAlt);
@@ -538,7 +692,24 @@ protected:
         const double t = now();
         if (k == lastKey && mod == lastKeyMod && t - lastKeyAt < 0.012) return true;
         lastKey = k; lastKeyMod = mod; lastKeyAt = t;
-        if (drag != None || card) return false;
+        if (editing >= 0) { // everything typed belongs to the lyric
+            if (k == kKeyEnter) finishLyric(true);
+            else if (k == kKeyTab) finishLyric(true, (mod & kModifierShift) ? -1 : 1);
+            else if (k == kKeyEscape) finishLyric(false);
+            else if (k == kKeyBackspace) {
+                if (fresh) typed.clear();
+                fresh = false;
+                while (!typed.empty() && (typed.back() & 0xC0) == 0x80) typed.pop_back();
+                if (!typed.empty()) typed.pop_back();
+                repaint();
+            }
+            return true;
+        }
+        if (drag != None || card || !song.tracks.empty()) return false;
+        if (k == kKeyEnter && mod == 0) { // type lyrics from the first selected note on
+            for (int i = 0; i < int(cur().size()); ++i) if (cur()[i].sel) { editLyric(i); return true; }
+            return false;
+        }
 
         const int s = kSnaps[snap].ticks;
         vr::Notes& ns = cur();
@@ -603,10 +774,32 @@ protected:
         fillColor(c);
         text(x, y, s, nullptr);
     }
-    void button(const Button& b, const char* s, bool on, bool strong = false) {
+    void words(float x, float y, const std::string& s, Color c, float size = 13, int align = ALIGN_LEFT | ALIGN_MIDDLE) {
+        bool wide = false;
+        for (unsigned char ch : s) wide = wide || ch >= 0xE3;
+        if (wide && japanese) fontFace("japanese");
+        label(x, y, s.c_str(), c, size, align);
+        fontFace(NANOVG_DEJAVU_SANS_TTF);
+    }
+    float trackY(int i) const { return cardY() + 52 + i * 26; }
+    int shownTracks() const { return std::min(12, int(song.tracks.size())); }
+    void drawTracks() {
+        const float x = cardX(), y = cardY();
+        rect(0, 0, getWidth(), getHeight(), Color(16, 21, 24, 0.6f));
+        rect(x, y, kCardW, 66 + shownTracks() * 26, Color(48, 57, 63), 6);
+        label(x + 24, y + 28, "Which track do you want in this pattern?", Color(232, 237, 239), 16);
+        for (int i = 0; i < shownTracks(); ++i) {
+            const bool hot = mouseX >= x && mouseX < x + kCardW && mouseY >= trackY(i) && mouseY < trackY(i) + 26;
+            if (hot) rect(x + 12, trackY(i), kCardW - 24, 25, Color(70, 122, 110), 4);
+            const vr::Track& t = song.tracks[i];
+            words(x + 24, trackY(i) + 13, t.name.empty() ? "Track " + std::to_string(i + 1) : t.name, Color(232, 237, 239));
+            label(x + kCardW - 24, trackY(i) + 13, (std::to_string(t.notes.size()) + " notes").c_str(), Color(178, 190, 196), 12, ALIGN_RIGHT | ALIGN_MIDDLE);
+        }
+    }
+    void button(const Button& b, const char* s, bool on, bool strong = false, float y = 8) {
         const Color bg = strong ? Color(232, 126, 58) : on ? Color(70, 122, 110) : Color(62, 72, 79);
-        rect(b.x, 8, b.w, 28, bg, 4);
-        label(b.x + b.w / 2, 22, s, strong ? Color(24, 20, 16) : Color(232, 237, 239), 13, ALIGN_CENTER | ALIGN_MIDDLE);
+        rect(b.x, y, b.w, 28, bg, 4);
+        words(b.x + b.w / 2, y + 14, s, strong ? Color(24, 20, 16) : Color(232, 237, 239), 13, ALIGN_CENTER | ALIGN_MIDDLE);
     }
 
     void outline(const vr::Note& n) {
@@ -662,8 +855,13 @@ protected:
             rect(x + 1, y + 1, std::max(2.f, w - 2), rowH - 3, n.sel ? Color(244, 158, 132) : Color(160, 214, 180), 2);
             rect(x + w - 4, y + 3, 2, rowH - 7, n.sel ? Color(168, 84, 62) : Color(84, 134, 106));
             if (w > 30) {
+                const Color c = n.sel ? Color(66, 26, 16) : Color(24, 44, 34);
+                save();
+                intersectScissor(x, y, w - 4, rowH);
+                words(x + 6, y + rowH / 2, n.lyric, voice.missing.count(n.lyric) ? Color(176, 24, 24) : c, 13);
                 std::snprintf(b, sizeof b, "%s%d", names[n.key % 12], n.key / 12);
-                label(x + 6, y + rowH / 2, b, n.sel ? Color(66, 26, 16) : Color(24, 44, 34), 11);
+                if (w > 90) label(x + w - 9, y + rowH / 2, b, c, 10, ALIGN_RIGHT | ALIGN_MIDDLE);
+                restore();
             }
         }
         if (drag == Scrub) {
@@ -679,6 +877,13 @@ protected:
         if (drag == Marquee && moved) {
             const float x0 = float(std::min(downX, mouseX)), y0 = float(std::min(downY, mouseY));
             rect(x0, y0, float(std::abs(mouseX - downX)), float(std::abs(mouseY - downY)), Color(244, 158, 132, 0.18f));
+        }
+        if (editing >= 0 && editing < int(cur().size())) {
+            const vr::Note& n = cur()[editing];
+            const float x = xOf(n.start), y = yOf(n.key) - 4, w = std::max(130.f, n.len * pxTick);
+            rect(x, y, w, rowH + 8, Color(250, 252, 252), 3);
+            const bool caret = fresh || std::fmod(now(), 1.) < 0.6;
+            words(x + 7, y + rowH / 2 + 4, fresh ? typed : typed + (caret ? "|" : ""), fresh ? Color(130, 140, 146) : Color(20, 26, 30), 14);
         }
         if (playPos >= 0) rect(xOf(int(playPos)), gt, 2, gb - gt, Color(232, 126, 58));
         restore();
@@ -719,6 +924,15 @@ protected:
         button(bGhosts, showGhosts ? "Ghosts: on" : "Ghosts: off", showGhosts);
         std::snprintf(b, sizeof b, "Snap: %s", kSnaps[snap].name);
         button(bSnap, b, false);
+        button(bVoice, (voice.folder.empty() ? std::string("Choose voicebank...") : "Voice: " + voice.name).c_str(), !voice.folder.empty(), voice.folder.empty(), 42);
+        button(bOpen, "Open song...", false, false, 42);
+        button(bUst, "Save .ust", false, false, 42);
+        button(bVsqx, "Save .vsqx", false, false, 42);
+        button(bVibrato, voice.vibrato ? "Vibrato: on" : "Vibrato: off", voice.vibrato, false, 42);
+        save();
+        scissor(702, 42, W - 702, 28);
+        words(W - 14, 56, voiceLine(), !voice.error.empty() || !voice.missing.empty() ? Color(244, 170, 110) : dim, 12, ALIGN_RIGHT | ALIGN_MIDDLE);
+        restore();
         std::snprintf(b, sizeof b, "Pattern %d", pattern);
         label(W - 14, 22, b, ink, 14, ALIGN_RIGHT | ALIGN_MIDDLE);
 
@@ -727,6 +941,7 @@ protected:
         label(12, gb + kFoot / 2, !notYet ? status.c_str() : armed ? "Not in the pattern yet."
               : "Not in the pattern yet. Press \"Connect to FL\" first.",
               warn || notYet ? Color(244, 170, 110) : dim, 12);
+        if (!song.tracks.empty()) drawTracks();
         if (card) drawCard();
     }
     DISTRHO_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(VocalRollUI)

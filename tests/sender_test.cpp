@@ -21,7 +21,7 @@ int main() {
     {   // ghosts come from the other instances only, and vanish with them
         Sender a; a.share({{1, {{0, 96, 60}}}});
         { Sender b; b.share({{1, {{0, 96, 72}}}, {2, {{0, 96, 80}}}});
-          int on = 0, off = 0; auto play = [&](Sender& s) { on = off = 0; s.playRemote([&](int k) { on = k; }, [&](int k) { off = k; }); };
+          int on = 0, off = 0; auto play = [&](Sender& s) { on = off = 0; s.playRemote([&](int k, int) { on = k; }, [&](int k) { off = k; }); };
           a.scrubGhosts(1, 50); play(b); assert(on == 72 && !off); play(b); assert(!on && !off); play(a); assert(!on);
           a.scrubGhosts(1, 96); play(b); assert(off == 72 && !on);
           a.scrubGhosts(1, 0); play(b); a.scrubGhosts(1, -1); play(b); assert(off == 72);
