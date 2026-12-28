@@ -1,0 +1,312 @@
+// Windows-only parts: where FL keeps its scripts, and the shortcut that makes
+// FL run the last piano roll script again.
+#pragma once
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#include <shlobj.h>
+
+namespace vr {
+inline bool isDir(const std::wstring& p) {
+    const DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// FL's user data folder can be moved; FL records it in the registry. Older
+// installs can leave a second one in Documents, so return every one that exists.
+inline std::vector<std::wstring> settingsDirs() {
+    std::vector<std::wstring> out;
+    const auto add = [&](std::wstring root) {
+        while (!root.empty() && (root.back() == L'\\' || root.back() == L'/')) root.pop_back();
+        const std::wstring p = root + L"\\FL Studio\\Settings";
+        if (isDir(p) && std::find(out.begin(), out.end(), p) == out.end()) out.push_back(p);
+    };
+    wchar_t buf[1024];
+    DWORD size = sizeof buf;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Image-Line\\Shared\\Paths", L"Shared data",
+                     RRF_RT_REG_SZ, nullptr, buf, &size) == ERROR_SUCCESS)
+        add(buf);
+    if (SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, SHGFP_TYPE_CURRENT, buf) == S_OK)
+        add(std::wstring(buf) + L"\\Image-Line");
+    return out;
+}
+
+inline bool writeFile(const std::wstring& path, const std::string& text) {
+    const HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD done = 0;
+    const BOOL ok = WriteFile(h, text.data(), DWORD(text.size()), &done, nullptr);
+    CloseHandle(h);
+    return ok && done == text.size();
+}
+
+inline bool writeScript(const std::string& text) {
+    const std::vector<std::wstring> dirs = settingsDirs();
+    bool ok = !dirs.empty();
+    for (const std::wstring& s : dirs) {
+        const std::wstring dir = s + L"\\Piano roll scripts";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        ok = writeFile(dir + L"\\VocalRoll Apply.pyscript", text) && ok;
+    }
+    return ok;
+}
+
+inline void writeLog(const std::string& text) {
+    for (const std::wstring& s : settingsDirs())
+        writeFile(s + L"\\Piano roll scripts\\VocalRoll log.txt", text);
+}
+
+// Finds FL's "Piano roll - ..." window inside this process.
+struct RollSearch { HWND found; bool hiddenToo; };
+inline BOOL CALLBACK rollChild(HWND h, LPARAM p) {
+    wchar_t t[64];
+    RollSearch* const s = reinterpret_cast<RollSearch*>(p);
+    if ((s->hiddenToo || IsWindowVisible(h)) && InternalGetWindowText(h, t, 64) > 0 && _wcsnicmp(t, L"Piano roll", 10) == 0) {
+        s->found = h;
+        return FALSE;
+    }
+    return TRUE;
+}
+inline BOOL CALLBACK rollTop(HWND h, LPARAM p) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    if (!rollChild(h, p)) return FALSE;
+    EnumChildWindows(h, rollChild, p);
+    return reinterpret_cast<RollSearch*>(p)->found == nullptr;
+}
+inline HWND findRoll(bool hiddenToo = false) {
+    RollSearch s{nullptr, hiddenToo};
+    EnumWindows(rollTop, reinterpret_cast<LPARAM>(&s));
+    return s.found;
+}
+inline bool rollVisible() { return findRoll() != nullptr; }
+
+// While `on`, an FL piano roll that opens gets an empty window shape: FL still
+// treats it as open, but nothing is drawn and clicks pass through to what is
+// behind it. FL has no findable piano roll window while it is closed, so this
+// listens to the messages of FL's main thread and acts as the window appears.
+// Editors that were already on screen are left alone.
+class Veil {
+    struct Item { HWND h; HRGN shape; }; // shape: the window's own, or null
+    std::mutex mutex;                    // never held while calling SetWindowRgn
+    std::vector<Item> veiled;
+    std::vector<HWND> known;             // editors visible before `on`
+    HHOOK hook = nullptr;
+    static std::atomic<Veil*>& active() { static std::atomic<Veil*> a{nullptr}; return a; }
+
+    static bool isEditor(HWND h) {
+        wchar_t c[32];
+        return GetClassNameW(h, c, 32) > 0 && wcscmp(c, L"TEventEditForm") == 0;
+    }
+    static BOOL CALLBACK noteChild(HWND h, LPARAM p) {
+        if (IsWindowVisible(h) && isEditor(h)) reinterpret_cast<Veil*>(p)->known.push_back(h);
+        return TRUE;
+    }
+    static BOOL CALLBACK noteTop(HWND h, LPARAM p) {
+        noteChild(h, p);
+        EnumChildWindows(h, noteChild, p);
+        return TRUE;
+    }
+    static bool isEmpty(HWND h) { RECT r; return GetWindowRgnBox(h, &r) == NULLREGION; }
+    static void makeEmpty(HWND h) { SetWindowRgn(h, CreateRectRgn(0, 0, 0, 0), FALSE); }
+
+    void seen(HWND h, UINT msg) {
+        {
+            std::lock_guard<std::mutex> l(mutex);
+            for (const Item& i : veiled)
+                if (i.h == h) { // FL may give the window a new shape: take it away again
+                    if (msg != WM_WINDOWPOSCHANGED || isEmpty(h)) return;
+                    goto again;
+                }
+            if (IsWindowVisible(h) && std::find(known.begin(), known.end(), h) != known.end()) return;
+            HRGN shape = CreateRectRgn(0, 0, 0, 0);
+            if (GetWindowRgn(h, shape) == ERROR) { DeleteObject(shape); shape = nullptr; }
+            veiled.push_back({h, shape}); // before SetWindowRgn, which sends messages itself
+        }
+    again:
+        makeEmpty(h);
+    }
+    static LRESULT CALLBACK onMessage(int code, WPARAM w, LPARAM l) {
+        const CWPSTRUCT* const m = reinterpret_cast<const CWPSTRUCT*>(l);
+        Veil* const v = active();
+        if (code == HC_ACTION && v) switch (m->message) {
+            case WM_CREATE: case WM_SHOWWINDOW: case WM_WINDOWPOSCHANGING: case WM_WINDOWPOSCHANGED:
+            case WM_SIZE: case WM_NCPAINT: case WM_ERASEBKGND:
+                if (isEditor(m->hwnd)) v->seen(m->hwnd, m->message);
+        }
+        return CallNextHookEx(nullptr, code, w, l);
+    }
+public:
+    void on() { // on FL's main thread
+        off();
+        Veil* none = nullptr;
+        if (!active().compare_exchange_strong(none, this)) return; // another VocalRoll is sending
+        known.clear();
+        EnumThreadWindows(GetCurrentThreadId(), noteTop, reinterpret_cast<LPARAM>(this));
+        hook = SetWindowsHookExW(WH_CALLWNDPROC, onMessage, nullptr, GetCurrentThreadId());
+        if (!hook) active() = nullptr;
+    }
+    void off() {
+        Veil* me = this;
+        active().compare_exchange_strong(me, nullptr);
+        if (hook) UnhookWindowsHookEx(hook);
+        hook = nullptr;
+        std::vector<Item> items;
+        { std::lock_guard<std::mutex> l(mutex); items.swap(veiled); }
+        for (const Item& i : items)
+            if (IsWindow(i.h)) SetWindowRgn(i.h, i.shape, TRUE); // Windows now owns the shape
+            else if (i.shape) DeleteObject(i.shape);
+    }
+    std::string describe() {
+        const HWND roll = findRoll();
+        if (!hook) return ", not hidden (could not listen)";
+        if (!roll) return ", no piano roll on screen";
+        if (isEmpty(roll)) return ", hidden";
+        std::lock_guard<std::mutex> l(mutex);
+        for (const Item& i : veiled) if (i.h == roll) return ", not hidden (FL reset its shape)";
+        return ", not hidden (" + std::to_string(veiled.size()) + " others caught, "
+             + std::to_string(known.size()) + " known)";
+    }
+};
+
+// Shortcuts and focus changes would clash with a held key or mouse button.
+inline bool userIsBusy() {
+    for (int k : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_SHIFT, VK_CONTROL, VK_MENU})
+        if (GetAsyncKeyState(k) & 0x8000) return true;
+    return false;
+}
+
+// Remembers where keyboard focus was, to give it back afterwards.
+class FocusKeeper {
+    HWND focus = nullptr;
+public:
+    void save() { focus = GetFocus(); } // called on FL's main thread
+    void giveBack() {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+        if (!focus || !IsWindow(focus) || pid != GetCurrentProcessId()) return;
+        const DWORD ui = GetWindowThreadProcessId(focus, nullptr);
+        AttachThreadInput(GetCurrentThreadId(), ui, TRUE);
+        SetForegroundWindow(GetAncestor(focus, GA_ROOT));
+        SetFocus(focus);
+        AttachThreadInput(GetCurrentThreadId(), ui, FALSE);
+        focus = nullptr;
+    }
+};
+
+// Keys go to whichever window has keyboard focus. That is usually VocalRoll's
+// own (it was just clicked), so hand focus to FL's piano roll first.
+// Returns a line for the log; `ok` is false if nothing was pressed.
+inline std::string pressRunLastScript(bool& ok) {
+    ok = false;
+    MSG m; // sharing focus with FL needs a message queue on this thread
+    PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE);
+    DWORD pid = 0;
+    const HWND front = GetForegroundWindow();
+    GetWindowThreadProcessId(front, &pid);
+    if (pid != GetCurrentProcessId()) return "FL is not the front window";
+
+    HWND target = findRoll();
+    const bool haveRoll = target != nullptr;
+    if (!target) target = FindWindowW(L"TFruityLoopsMainForm", nullptr);
+    std::string note = haveRoll ? "piano roll window found" : "piano roll window NOT found, using main window";
+    if (target) {
+        wchar_t title[96] = L"";
+        InternalGetWindowText(target, title, 96);
+        note += " \"";
+        for (const wchar_t* c = title; *c; ++c) note += *c < 128 ? char(*c) : '?';
+        note += "\"";
+        const DWORD ui = GetWindowThreadProcessId(target, &pid);
+        if (pid == GetCurrentProcessId()) {
+            const HWND root = GetAncestor(target, GA_ROOT);
+            if (root != front) SetForegroundWindow(root);
+            AttachThreadInput(GetCurrentThreadId(), ui, TRUE);
+            const HWND before = GetFocus();
+            if (before != target && !IsChild(target, before)) SetFocus(target);
+            const HWND after = GetFocus();
+            AttachThreadInput(GetCurrentThreadId(), ui, FALSE);
+            wchar_t a[64] = L"", b[64] = L"";
+            GetClassNameW(before, a, 64);
+            GetClassNameW(after, b, 64);
+            note += ", focus ";
+            for (const wchar_t* c = a; *c; ++c) note += char(*c);
+            note += " -> ";
+            for (const wchar_t* c = b; *c; ++c) note += char(*c);
+        }
+    }
+    Sleep(40);
+    const WORD keys[] = {VK_CONTROL, VK_MENU, 'Y'};
+    int sent = 0;
+    for (int i = 0; i < 6; ++i) {
+        const WORD k = keys[i < 3 ? i : 5 - i];
+        INPUT in = {};
+        in.type = INPUT_KEYBOARD;
+        in.ki.wVk = k;
+        in.ki.wScan = WORD(MapVirtualKeyW(k, MAPVK_VK_TO_VSC));
+        in.ki.dwFlags = i < 3 ? 0 : KEYEVENTF_KEYUP;
+        sent += int(SendInput(1, &in, sizeof in));
+        Sleep(20);
+    }
+    ok = sent == 6;
+    return note + (ok ? ", shortcut pressed" : ", Windows blocked the shortcut");
+}
+
+// One background thread. Stopping it keeps answering window messages, because
+// the thread may be waiting on FL's main thread at that moment.
+class Worker {
+    HANDLE thread = nullptr;
+    void (*fn)(void*);
+    void* arg;
+    static DWORD WINAPI entry(LPVOID p) {
+        Worker* w = static_cast<Worker*>(p);
+        w->fn(w->arg);
+        return 0;
+    }
+public:
+    Worker(void (*f)(void*), void* a) : fn(f), arg(a) { thread = CreateThread(nullptr, 0, entry, this, 0, nullptr); }
+    void join() {
+        if (!thread) return;
+        while (MsgWaitForMultipleObjects(1, &thread, FALSE, INFINITE, QS_SENDMESSAGE) == WAIT_OBJECT_0 + 1) {
+            MSG m;
+            PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE);
+        }
+        CloseHandle(thread);
+        thread = nullptr;
+    }
+};
+inline void sleepMs(int ms) { Sleep(DWORD(ms)); }
+} // namespace vr
+#else
+#include <chrono>
+#include <cstdio>
+#include <thread>
+namespace vr { // stand-ins so the window can be tested on Linux
+inline bool writeScript(const std::string& text) {
+    FILE* f = std::fopen("/tmp/VocalRoll Apply.pyscript", "w");
+    if (!f) return false;
+    std::fwrite(text.data(), 1, text.size(), f);
+    std::fclose(f);
+    return true;
+}
+inline void writeLog(const std::string& text) {
+    if (FILE* f = std::fopen("/tmp/VocalRoll log.txt", "w")) { std::fputs(text.c_str(), f); std::fclose(f); }
+}
+inline bool rollVisible() { return false; }
+struct Veil { void on() {} void off() {} std::string describe() { return ""; } };
+struct FocusKeeper { void save() {} void giveBack() {} };
+inline bool userIsBusy() { return false; }
+inline std::string pressRunLastScript(bool& ok) { ok = true; return "test: shortcut pressed"; }
+class Worker {
+    std::thread t;
+public:
+    Worker(void (*f)(void*), void* a) : t(f, a) {}
+    void join() { if (t.joinable()) t.join(); }
+};
+inline void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+} // namespace vr
+#endif

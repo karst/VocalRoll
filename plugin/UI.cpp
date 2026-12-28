@@ -1,0 +1,739 @@
+#include "DistrhoUI.hpp"
+#include "Sender.hpp"
+#include <chrono>
+#include <cmath>
+#include <ctime>
+
+START_NAMESPACE_DISTRHO
+
+vr::Sender& senderOf(void* plugin); // Plugin.cpp
+
+static double now() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static const struct { const char* name; int ticks; } kSnaps[] = {
+    {"None", 1}, {"1/6 step", 4}, {"1/4 step", 6}, {"1/3 step", 8}, {"1/2 step", 12},
+    {"Step", 24}, {"1/2 beat", 48}, {"Beat", 96}, {"Bar", 384}};
+static const int kSnapCount = 9;
+
+class VocalRollUI : public UI {
+    static constexpr float kTop = 44, kRuler = 22, kKeys = 64, kFoot = 26;
+    struct Button { float x, w; };
+    Button bSend{12, 90}, bAuto{108, 80}, bFl{194, 124}, bSnap{640, 112}, bGhosts{758, 92};
+    Button toolButton(int i) const { return {330.f + i * 50, 49}; }
+    static constexpr double kAutoDelay = 0.15; // seconds from an edit to FL
+    static constexpr float kCardW = 520, kCardH = 212;
+
+    vr::Patterns patterns, owned;
+    int pattern = 1;
+    float scrollX = 0, scrollY = (127 - 76) * 18.f, pxTick = 0.9f, rowH = 18;
+    int snap = 5, snapBefore = 0, lastLen = 96;
+    float playPos = -1;
+
+    enum Tool { Draw, Paint, Erase, Slice, Select, Play } tool = Draw;
+    enum Drag { None, Move, Resize, Erasing, Painting, Slicing, Marquee, Pan, Scrub } drag = None;
+    int dragIdx = -1;          // the note under the mouse, as an index into `orig`
+    vr::Notes orig;            // the notes when the drag started
+    double downX = 0, downY = 0, mouseX = -1, mouseY = -1;
+    bool moved = false;
+    int previewKey = -1;
+    int scrubTick = -1;        // where the scrub line is, or -1
+    vr::Notes scrubbed;        // notes sounding because of scrubbing
+    vr::Notes ghostNotes;
+    int ghostsSeen = -1;
+    bool showGhosts = true;
+
+    vr::Notes before;          // for undo: the notes at the last finished edit
+    std::vector<std::pair<int, vr::Notes>> undo, redo;
+    static vr::Notes clipboard; // shared by all VocalRoll windows
+    uint lastKey = 0, lastKeyMod = 0;
+    double lastKeyAt = 0;
+
+    vr::Sender& sender;
+    enum Phase { Idle, Arming, Sending } phase = Idle;
+    double editedAt = 0;
+    bool paused = false; // after a failed send, wait for the next edit
+    // FL destroys this window every time it is closed, so what must last for the
+    // whole FL session is static.
+    static bool armed, arming, cardClosed, autoSend;
+    bool card = false; // the "connect to FL" instructions
+    std::string status = "Left click draws, right click erases, Ctrl+drag selects, Shift+drag copies.";
+    bool warn = false;
+
+public:
+    VocalRollUI() : UI(DISTRHO_UI_DEFAULT_WIDTH, DISTRHO_UI_DEFAULT_HEIGHT), sender(senderOf(getPluginInstancePointer())) {
+        loadSharedResources();
+        setGeometryConstraints(920, 360, false);
+        if (arming) { // the helper reopened this window after FL's piano roll closed
+            arming = false;
+            armed = true;
+        }
+        sender.log(std::string("window opened") + (armed ? ", connected" : ", not connected yet")
+                   + (sender.isBusy() ? ", send under way" : ""));
+        if (sender.isBusy()) phase = Sending;
+        else setParam(kRequest, 0); // a project saved mid-send must not start one
+        editedAt = now();
+    }
+
+    ~VocalRollUI() override {
+        if (scrubTick >= 0) sender.scrubGhosts(pattern, -1); // closed mid-scrub
+    }
+
+protected:
+    vr::Notes& cur() { return patterns[pattern]; }
+
+    void setParam(uint32_t i, float v) {
+        editParameter(i, true);
+        setParameterValue(i, v);
+        editParameter(i, false);
+    }
+    void say(const std::string& s, bool w = false) { status = s; warn = w; repaint(); }
+
+    // ---- host -> window
+    void parameterChanged(uint32_t i, float v) override {
+        const int iv = int(std::lround(v));
+        if (i == kPattern && iv >= 1 && iv != pattern) {
+            stopPreview();
+            stopScrub();
+            drag = None;
+            pattern = iv;
+            before = cur();
+            ghostsSeen = -1;
+            paused = false;
+            editedAt = now();
+            repaint();
+        } else if (i == kRequest && phase == Arming && iv == 0) {
+            phase = Idle; // the helper saw FL's piano roll close
+            arming = false;
+            armed = true;
+            editedAt = now();
+            sender.log("back from connecting");
+            say("Back from FL's piano roll. No notes in the pattern? Press \"Connect to FL\" and run the script again.");
+        } else if (i == kPlayPos && v != playPos) {
+            playPos = v;
+            repaint();
+        }
+    }
+    void stateChanged(const char* key, const char* value) override {
+        if (std::strcmp(key, "sent") == 0) return;
+        (std::strcmp(key, "notes") == 0 ? patterns : owned) = vr::parse(value);
+        before = cur();
+        repaint();
+    }
+
+    // ---- sending notes to FL
+    void edited() {
+        vr::tidy(cur());
+        if (cur() == before) return repaint();
+        undo.push_back({pattern, before});
+        if (undo.size() > 200) undo.erase(undo.begin());
+        redo.clear();
+        commit();
+    }
+    void commit() {
+        before = cur();
+        sender.share(patterns);
+        setState("notes", vr::serialize(patterns).c_str());
+        paused = false;
+        editedAt = now();
+        repaint();
+    }
+    void step(std::vector<std::pair<int, vr::Notes>>& from, std::vector<std::pair<int, vr::Notes>>& to) {
+        // Only this pattern: the editor always shows the pattern FL has selected.
+        for (auto it = from.rbegin(); it != from.rend(); ++it)
+            if (it->first == pattern) {
+                to.push_back({pattern, cur()});
+                cur() = it->second;
+                from.erase(std::next(it).base());
+                return commit();
+            }
+    }
+    bool writeNotes(bool connecting) {
+        vr::Notes all = owned[pattern];
+        all.insert(all.end(), cur().begin(), cur().end());
+        std::sort(all.begin(), all.end());
+        all.erase(std::unique(all.begin(), all.end()), all.end());
+        if (all.size() > 3000) all = cur(); // plenty of history; keep projects small
+        owned[pattern] = all;
+        setState("owned", vr::serialize(owned).c_str());
+        if (vr::writeScript(vr::makeScript(cur(), all, connecting))) return true;
+        say("Couldn't write the script into FL's settings folder.", true);
+        return false;
+    }
+    bool unsent() {
+        const vr::Patterns done = sender.getSent();
+        const auto it = done.find(pattern);
+        return it == done.end() ? !cur().empty() : !(it->second == cur());
+    }
+    void send() {
+        if (phase != Idle) return;
+        if (!armed) { card = true; return repaint(); }
+        if (!sender.canBegin()) { editedAt = now(); return; } // Auto tries again
+        if (!writeNotes(false)) return;
+        paused = false;
+        phase = Sending;
+        sender.begin(pattern, cur());
+        setParam(kRequest, 1); // the helper resets this when it is done
+        say("Sending...");
+    }
+    void openFl() {
+        if (phase == Arming) { // second press: leave this mode
+            phase = Idle;
+            arming = false;
+            setParam(kRequest, 0);
+            return say("Cancelled.");
+        }
+        if (phase != Idle || !writeNotes(true)) return;
+        sender.log("connecting: opening FL's piano roll");
+        phase = Arming;
+        arming = true;
+        setParam(kRequest, 2);
+        say("In FL's piano roll: Tools > Scripting > VocalRoll > VocalRoll Apply. Then close the piano roll.");
+    }
+    void uiIdle() override {
+        const double t = now();
+        if (ghostsSeen != vr::Sender::ghostVersion()) {
+            ghostsSeen = vr::Sender::ghostVersion();
+            ghostNotes = sender.ghosts(pattern);
+            repaint();
+        }
+        if (phase == Sending && !sender.isBusy()) {
+            phase = Idle;
+            setParam(kRequest, 0); // the helper can close FL's piano roll now
+            const vr::Sender::Result res = sender.takeResult();
+            paused = res != vr::Sender::Sent && res != vr::Sender::None;
+            char b[96];
+            switch (res) {
+            case vr::Sender::Sent: {
+                std::snprintf(b, sizeof b, "Sent %d notes to pattern %d.", int(sender.getSent()[pattern].size()), pattern);
+                say(b);
+                break;
+            }
+            case vr::Sender::WrongChannel:
+                say("FL's piano roll is on another channel. Click this channel in the Channel Rack, then Send.", true); break;
+            case vr::Sender::NoAnswer:
+                say("The helper script didn't answer. Check that it is enabled in FL's MIDI settings.", true); break;
+            case vr::Sender::NotPressed:
+                say("FL wasn't in front, so nothing was sent. Press Send again.", true); break;
+            case vr::Sender::None: break;
+            }
+        } else if (autoSend && phase == Idle && drag == None && !card && !paused && t - editedAt > kAutoDelay) {
+            editedAt = t;
+            if (!unsent() || vr::userIsBusy()) return;
+            if (armed) send();
+            else if (!cardClosed) { card = true; repaint(); }
+        }
+    }
+
+    // ---- geometry
+    float gridTop() const { return kTop + kRuler; }
+    float xOf(int tick) const { return kKeys + tick * pxTick - scrollX; }
+    float yOf(int key) const { return gridTop() + (127 - key) * rowH - scrollY; }
+    int tickAt(double x) const { return int(std::floor((x - kKeys + scrollX) / pxTick)); }
+    int keyAt(double y) const { return std::max(0, std::min(127, 127 - int(std::floor((y - gridTop() + scrollY) / rowH)))); }
+    int snapTicks(uint mod) const { return (mod & kModifierAlt) ? 1 : kSnaps[snap].ticks; }
+    bool inGrid(double x, double y) const { return x >= kKeys && y >= gridTop() && y < getHeight() - kFoot; }
+    int hit(double x, double y) {
+        const int t = tickAt(x), k = keyAt(y);
+        const vr::Notes& ns = cur();
+        for (int i = int(ns.size()) - 1; i >= 0; --i)
+            if (ns[i].key == k && t >= ns[i].start && t < ns[i].start + ns[i].len) return i;
+        return -1;
+    }
+    bool onEdge(int i, double x) {
+        const vr::Note& n = cur()[i];
+        return x > xOf(n.start + n.len) - std::min(9.f, n.len * pxTick / 3);
+    }
+    float cardX() const { return std::floor((getWidth() - kCardW) / 2); }
+    float cardY() const { return std::floor((getHeight() - kCardH) / 2); }
+    void clampScroll() {
+        const float h = getHeight() - gridTop() - kFoot;
+        scrollX = std::max(0.f, scrollX);
+        scrollY = std::max(0.f, std::min(128 * rowH - h, scrollY));
+    }
+    void zoom(float factor, double aroundX) {
+        const float t = float(aroundX - kKeys + scrollX) / pxTick;
+        pxTick = std::max(0.05f, std::min(8.f, pxTick * factor));
+        scrollX = t * pxTick - float(aroundX - kKeys);
+        clampScroll();
+        repaint();
+    }
+
+    // ---- mouse
+    void preview(int key) {
+        if (key == previewKey) return;
+        stopPreview();
+        sendNote(0, uint8_t(key), 100);
+        previewKey = key;
+    }
+    void stopPreview() {
+        if (previewKey >= 0) sendNote(0, uint8_t(previewKey), 0);
+        previewKey = -1;
+    }
+    bool in(const Button& b, double x) const { return x >= b.x && x < b.x + b.w; }
+
+    void eraseAt(double x, double y, bool wholeSelection) {
+        const int i = inGrid(x, y) ? hit(x, y) : -1;
+        if (i < 0) return;
+        if (wholeSelection && cur()[i].sel) vr::removeSelected(cur());
+        else cur().erase(cur().begin() + i);
+        repaint();
+    }
+    void paintAt(double x, double y) {
+        if (!inGrid(x, y)) return;
+        const int key = keyAt(y), len = std::max(1, lastLen);
+        const int start = std::max(0, tickAt(x)) / len * len;
+        for (const vr::Note& n : cur())
+            if (n.key == key && n.start < start + len && start < n.start + n.len) return;
+        cur().push_back(vr::Note(start, len, key));
+        preview(key);
+        repaint();
+    }
+    // Alt + right button, or the Play tool: hear every note at the mouse's place
+    // in time, whatever its height. Dragging sideways scrubs through the pattern.
+    void scrubAt(double x) {
+        const int t = tickAt(std::max(x, double(kKeys)));
+        vr::Notes now;
+        for (const vr::Note& n : cur())
+            if (t >= n.start && t < n.start + n.len) now.push_back(n);
+        const auto has = [](const vr::Notes& ns, const vr::Note& n) { return std::find(ns.begin(), ns.end(), n) != ns.end(); };
+        for (const vr::Note& n : scrubbed) if (!has(now, n)) sendNote(0, uint8_t(n.key), 0);
+        for (const vr::Note& n : now) if (!has(scrubbed, n)) sendNote(0, uint8_t(n.key), 100);
+        scrubbed = now;
+        scrubTick = t;
+        if (showGhosts) sender.scrubGhosts(pattern, t);
+        repaint();
+    }
+    void stopScrub() {
+        for (const vr::Note& n : scrubbed) sendNote(0, uint8_t(n.key), 0);
+        scrubbed.clear();
+        if (scrubTick >= 0) sender.scrubGhosts(pattern, -1);
+        scrubTick = -1;
+    }
+    void sliceAt(double y, uint mod) {
+        // the cut stays where the button went down; dragging up or down cuts more notes
+        const int i = hit(downX, y);
+        if (i >= 0 && vr::slice(cur(), i, vr::snapTo(tickAt(downX), snapTicks(mod)))) repaint();
+    }
+    void startDrag(Drag d, int idx) {
+        drag = d;
+        orig = cur();
+        dragIdx = idx;
+        moved = false;
+    }
+
+    void toolbar(const MouseEvent& e) {
+        const double x = e.pos.getX();
+        if (in(bSnap, x)) { // right click goes back
+            snap = (snap + (e.button == kMouseButtonRight ? kSnapCount - 1 : 1)) % kSnapCount;
+            return repaint();
+        }
+        if (e.button != kMouseButtonLeft) return;
+        if (in(bSend, x)) send();
+        else if (in(bAuto, x)) { autoSend = !autoSend; paused = false; editedAt = now(); }
+        else if (in(bFl, x)) { if (phase == Arming) openFl(); else card = true; }
+        else if (in(bGhosts, x)) showGhosts = !showGhosts;
+        else for (int i = 0; i < 6; ++i) if (in(toolButton(i), x)) tool = Tool(i);
+        repaint();
+    }
+
+    bool onMouse(const MouseEvent& e) override {
+        const double x = e.pos.getX(), y = e.pos.getY();
+        if (!e.press) {
+            stopPreview();
+            stopScrub();
+            const Drag was = drag;
+            drag = None;
+            if (was == None) return false;
+            if (was != Marquee && was != Pan && was != Scrub) edited();
+            updateCursor(x, y, e.mod);
+            repaint();
+            return true;
+        }
+        if (drag != None) return true;
+        getWindow().focus(); // so the keyboard shortcuts arrive here
+        if (card) {
+            const float cx = cardX(), by = cardY() + kCardH - 48;
+            if (y >= by && y < by + 32 && x >= cx + 24 && x < cx + 224) { card = false; openFl(); }
+            else if (y >= by && y < by + 32 && x >= cx + 236 && x < cx + 336) { card = false; cardClosed = true; repaint(); }
+            return true;
+        }
+        if (y < kTop) { if (y >= 8 && y <= 36) toolbar(e); return true; }
+        downX = mouseX = x; downY = mouseY = y;
+        const bool ctrl = e.mod & kModifierControl, shift = e.mod & kModifierShift;
+        if (e.button == kMouseButtonMiddle || (e.button == kMouseButtonRight && shift)) {
+            startDrag(Pan, -1);
+            return true;
+        }
+        if (x < kKeys && y >= gridTop() && y < getHeight() - kFoot) { preview(keyAt(y)); return true; }
+        if (!inGrid(x, y)) return false;
+        const int i = hit(x, y);
+
+        if ((e.button == kMouseButtonRight && (e.mod & kModifierAlt)) || (e.button == kMouseButtonLeft && tool == Play && !ctrl)) {
+            startDrag(Scrub, -1);
+            scrubAt(x);
+            return true;
+        }
+        if (e.button == kMouseButtonRight || tool == Erase) {
+            startDrag(Erasing, -1);
+            eraseAt(x, y, true);
+            return true;
+        }
+        if (ctrl) { // Ctrl selects with any tool; adding Shift keeps the old selection
+            if (!shift) vr::selectAll(cur(), false);
+            if (i >= 0) cur()[i].sel = true;
+            startDrag(Marquee, -1);
+            repaint();
+            return true;
+        }
+        if (tool == Slice) { startDrag(Slicing, -1); sliceAt(y, e.mod); return true; }
+        if (i >= 0) {
+            if (shift && !onEdge(i, x)) { // drag away a copy; the originals stay put
+                const bool group = cur()[i].sel;
+                vr::Notes copies;
+                int idx = 0;
+                for (int k = 0; k < int(cur().size()); ++k) {
+                    vr::Note& n = cur()[k];
+                    if (group ? n.sel : k == i) {
+                        if (k == i) idx = int(copies.size());
+                        copies.push_back(vr::Note(n.start, n.len, n.key, group));
+                        n.sel = false;
+                    }
+                }
+                idx += int(cur().size());
+                cur().insert(cur().end(), copies.begin(), copies.end());
+                startDrag(Move, idx);
+            } else startDrag(onEdge(i, x) ? Resize : Move, i);
+            lastLen = cur()[dragIdx].len;
+            preview(cur()[dragIdx].key);
+        } else if (tool == Select) {
+            vr::selectAll(cur(), false);
+            startDrag(Marquee, -1);
+        } else if (tool == Paint) {
+            vr::selectAll(cur(), false);
+            startDrag(Painting, -1);
+            paintAt(x, y);
+        } else {
+            vr::selectAll(cur(), false);
+            const int s = snapTicks(e.mod);
+            cur().push_back(vr::Note(std::max(0, tickAt(x)) / s * s, lastLen, keyAt(y)));
+            startDrag(shift ? Resize : Move, int(cur().size()) - 1); // Shift: add and set the length
+            preview(keyAt(y));
+        }
+        repaint();
+        return true;
+    }
+
+    void updateCursor(double x, double y, uint mod) {
+        MouseCursor c = kMouseCursorArrow;
+        if (!card && inGrid(x, y)) {
+            const int i = hit(x, y);
+            if (drag == Pan) c = kMouseCursorAllScroll;
+            else if (drag == Scrub || tool == Play) c = kMouseCursorHand;
+            else if (drag == Resize) c = kMouseCursorLeftRight;
+            else if (drag == Move) c = kMouseCursorAllScroll;
+            else if ((mod & kModifierControl) || tool == Slice) c = kMouseCursorCrosshair;
+            else if (tool == Erase) c = i >= 0 ? kMouseCursorNotAllowed : kMouseCursorArrow;
+            else if (i >= 0) c = onEdge(i, x) ? kMouseCursorLeftRight : kMouseCursorAllScroll;
+            else if (tool == Select) c = kMouseCursorCrosshair;
+        }
+        setCursor(c);
+    }
+
+    bool onMotion(const MotionEvent& e) override {
+        const double x = e.pos.getX(), y = e.pos.getY(), px = mouseX, py = mouseY;
+        mouseX = x; mouseY = y;
+        updateCursor(x, y, e.mod);
+        if (std::abs(x - downX) > 3 || std::abs(y - downY) > 3) moved = true;
+        switch (drag) {
+        case None: break;
+        case Pan:
+            scrollX -= float(x - px); scrollY -= float(y - py);
+            clampScroll();
+            break;
+        case Erasing: case Painting: case Slicing: {
+            // a fast mouse jumps many pixels at once: visit everything in between
+            const int steps = 1 + int(std::max(std::abs(x - px), std::abs(y - py)) / 5);
+            for (int i = 1; i <= steps; ++i) {
+                const double ix = px + (x - px) * i / steps, iy = py + (y - py) * i / steps;
+                if (drag == Erasing) eraseAt(ix, iy, false);
+                else if (drag == Painting) paintAt(ix, iy);
+                else sliceAt(iy, e.mod);
+            }
+            break;
+        }
+        case Scrub: scrubAt(x); break;
+        case Marquee: {
+            const int t0 = tickAt(std::min(x, downX)), t1 = tickAt(std::max(x, downX));
+            const int k0 = keyAt(std::max(y, downY)), k1 = keyAt(std::min(y, downY));
+            cur() = orig;
+            if (moved) for (vr::Note& n : cur())
+                if (n.start <= t1 && n.start + n.len > t0 && n.key >= k0 && n.key <= k1) n.sel = true;
+            break;
+        }
+        case Move: {
+            if (!moved) break; // a plain click must not pull a note onto the grid
+            const vr::Note& o = orig[dragIdx];
+            const int by = vr::snapTo(o.start + int((x - downX) / pxTick), snapTicks(e.mod)) - o.start;
+            const int keys = keyAt(y) - keyAt(downY);
+            cur() = orig;
+            if (o.sel) vr::shift(cur(), by, keys, true);
+            else {
+                cur()[dragIdx].start = std::max(0, o.start + by);
+                cur()[dragIdx].key = std::max(0, std::min(127, o.key + keys));
+            }
+            preview(cur()[dragIdx].key);
+            break;
+        }
+        case Resize: {
+            if (!moved) break;
+            const vr::Note& o = orig[dragIdx];
+            const int s = snapTicks(e.mod);
+            const int by = vr::snapTo(o.start + o.len + int((x - downX) / pxTick), s) - o.start - o.len;
+            cur() = orig;
+            for (int k = 0; k < int(orig.size()); ++k)
+                if (o.sel ? orig[k].sel : k == dragIdx)
+                    cur()[k].len = std::max(std::min(s, orig[k].len), orig[k].len + by);
+            lastLen = cur()[dragIdx].len;
+            break;
+        }
+        }
+        repaint();
+        return true;
+    }
+    bool onScroll(const ScrollEvent& e) override {
+        const float d = float(e.delta.getY());
+        if (e.mod & kModifierControl) { zoom(std::pow(1.2f, d), e.pos.getX()); return true; }
+        if (e.mod & kModifierShift) scrollX -= d * 80;
+        else { scrollY -= d * rowH * 3; scrollX += float(e.delta.getX()) * 80; }
+        clampScroll();
+        repaint();
+        return true;
+    }
+    void onResize(const ResizeEvent& e) override { UI::onResize(e); clampScroll(); }
+
+    // ---- keyboard: the same keys as FL's piano roll
+    void copySelected() {
+        vr::Notes out;
+        for (const vr::Note& n : cur()) if (n.sel) out.push_back(n);
+        if (!out.empty()) clipboard = out;
+    }
+    void paste() {
+        // in place, as FL does; into view if that place is not on screen
+        if (clipboard.empty()) return;
+        vr::selectAll(cur(), false);
+        int from = 1 << 30;
+        for (const vr::Note& n : clipboard) from = std::min(from, n.start);
+        const int left = tickAt(kKeys), right = tickAt(getWidth());
+        const int by = from >= left && from < right ? 0 : (left + 383) / 384 * 384 - from / 384 * 384;
+        for (vr::Note n : clipboard) { n.start += by; n.sel = true; cur().push_back(n); }
+    }
+    bool onKeyboard(const KeyboardEvent& e) override {
+        if (!e.press) return false;
+        uint k = e.key;
+        if (k >= 'A' && k <= 'Z') k += 32;
+        const uint mod = e.mod & (kModifierShift | kModifierControl | kModifierAlt);
+        // FL can deliver one key press both directly and through the plugin interface
+        const double t = now();
+        if (k == lastKey && mod == lastKeyMod && t - lastKeyAt < 0.012) return true;
+        lastKey = k; lastKeyMod = mod; lastKeyAt = t;
+        if (drag != None || card) return false;
+
+        const int s = kSnaps[snap].ticks;
+        vr::Notes& ns = cur();
+        bool selectionOnly = false;
+        if (mod == 0) switch (k) {
+            case 'p': tool = Draw; selectionOnly = true; break;
+            case 'b': tool = Paint; selectionOnly = true; break;
+            case 'd': tool = Erase; selectionOnly = true; break;
+            case 'c': tool = Slice; selectionOnly = true; break;
+            case 'e': tool = Select; selectionOnly = true; break;
+            case 'y': tool = Play; selectionOnly = true; break;
+            case kKeyDelete: vr::removeSelected(ns); break;
+            case kKeyBackspace: std::swap(snap, snapBefore); selectionOnly = true; break;
+            case kKeyPageUp: zoom(1.25f, (kKeys + getWidth()) / 2); return true;
+            case kKeyPageDown: zoom(0.8f, (kKeys + getWidth()) / 2); return true;
+            default: return false;
+        } else if (mod == kModifierControl) switch (k) {
+            case 'a': vr::selectAll(ns, true); selectionOnly = true; break;
+            case 'd': vr::selectAll(ns, false); selectionOnly = true; break;
+            case 'c': copySelected(); return true;
+            case 'x': copySelected(); vr::removeSelected(ns); break;
+            case 'v': paste(); break;
+            case 'b': vr::duplicate(ns, std::max(s, 24)); break;
+            case 'l': vr::legato(ns); break;
+            case 'q': vr::quantize(ns, s, true); break;
+            case 'z': step(undo, redo); return true;
+            case kKeyUp: vr::shift(ns, 0, 12); break;
+            case kKeyDown: vr::shift(ns, 0, -12); break;
+            default: return false;
+        } else if (mod == kModifierShift) switch (k) {
+            case kKeyUp: vr::shift(ns, 0, 1); break;
+            case kKeyDown: vr::shift(ns, 0, -1); break;
+            case kKeyLeft: vr::shift(ns, -s, 0); break;
+            case kKeyRight: vr::shift(ns, s, 0); break;
+            case 'i': for (vr::Note& n : ns) n.sel = !n.sel; selectionOnly = true; break;
+            case 'q': vr::quantize(ns, s, false); break;
+            default: return false;
+        } else if (mod == kModifierAlt) switch (k) {
+            case kKeyLeft: vr::shift(ns, -1, 0); break;
+            case kKeyRight: vr::shift(ns, 1, 0); break;
+            case 'v': showGhosts = !showGhosts; selectionOnly = true; break;
+            default: return false;
+        } else if (mod == (kModifierControl | kModifierShift) && k == 'z') { step(redo, undo); return true; }
+        else return false;
+
+        if (!selectionOnly) edited();
+        updateCursor(mouseX, mouseY, 0);
+        repaint();
+        return true;
+    }
+
+    // ---- drawing
+    void rect(float x, float y, float w, float h, Color c, float r = 0) {
+        beginPath();
+        if (r > 0) roundedRect(x, y, w, h, r); else this->UI::rect(x, y, w, h);
+        fillColor(c);
+        fill();
+    }
+    void label(float x, float y, const char* s, Color c, float size = 13, int align = ALIGN_LEFT | ALIGN_MIDDLE) {
+        fontSize(size);
+        textAlign(align);
+        fillColor(c);
+        text(x, y, s, nullptr);
+    }
+    void button(const Button& b, const char* s, bool on, bool strong = false) {
+        const Color bg = strong ? Color(232, 126, 58) : on ? Color(70, 122, 110) : Color(62, 72, 79);
+        rect(b.x, 8, b.w, 28, bg, 4);
+        label(b.x + b.w / 2, 22, s, strong ? Color(24, 20, 16) : Color(232, 237, 239), 13, ALIGN_CENTER | ALIGN_MIDDLE);
+    }
+
+    void outline(const vr::Note& n) {
+        beginPath();
+        roundedRect(xOf(n.start) - 1.5f, yOf(n.key) - 1.5f, n.len * pxTick + 3, rowH + 2, 3);
+        strokeColor(Color(225, 240, 230, 0.8f));
+        strokeWidth(1);
+        stroke();
+    }
+    void drawCard() {
+        const float x = cardX(), y = cardY(), by = y + kCardH - 48;
+        const Color ink(232, 237, 239), dim(178, 190, 196);
+        rect(0, 0, getWidth(), getHeight(), Color(16, 21, 24, 0.6f));
+        rect(x, y, kCardW, kCardH, Color(48, 57, 63), 6);
+        label(x + 24, y + 30, "Connect to FL (once each time you start FL)", ink, 16);
+        label(x + 24, y + 62, "1.  FL's own piano roll opens. Click the small arrow at its top left.", dim, 13);
+        label(x + 24, y + 88, "2.  Choose Tools > Scripting > VocalRoll > VocalRoll Apply.", dim, 13);
+        label(x + 24, y + 114, "3.  Close FL's piano roll. After that, notes go over by themselves.", dim, 13);
+        rect(x + 24, by, 200, 32, Color(232, 126, 58), 4);
+        label(x + 124, by + 16, "Open FL's piano roll", Color(24, 20, 16), 13, ALIGN_CENTER | ALIGN_MIDDLE);
+        rect(x + 236, by, 100, 32, Color(62, 72, 79), 4);
+        label(x + 286, by + 16, "Not now", ink, 13, ALIGN_CENTER | ALIGN_MIDDLE);
+    }
+
+    void onNanoDisplay() override {
+        const float W = getWidth(), H = getHeight(), gt = gridTop(), gb = H - kFoot;
+        const Color ink(232, 237, 239), dim(158, 171, 178);
+        fontFace(NANOVG_DEJAVU_SANS_TTF);
+        rect(0, 0, W, H, Color(38, 46, 51));
+
+        save();
+        scissor(kKeys, gt, W - kKeys, gb - gt);
+        static const bool black[12] = {0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0};
+        for (int k = 0; k < 128; ++k) {
+            const float y = yOf(k);
+            if (y > gb || y + rowH < gt) continue;
+            rect(kKeys, y, W - kKeys, rowH - 1, black[k % 12] ? Color(43, 53, 59) : Color(51, 62, 69));
+        }
+        const float s = float(kSnaps[snap].ticks);
+        const float step = s * pxTick >= 7 ? s : 24 * pxTick >= 7 ? 24 : 96 * pxTick >= 7 ? 96 : 384;
+        for (float t = std::floor(scrollX / pxTick / step) * step; xOf(int(t)) < W; t += step) {
+            const int it = int(t);
+            const bool bar = it % 384 == 0, beat = it % 96 == 0;
+            rect(std::floor(xOf(it)), gt, 1, gb - gt, bar ? Color(16, 21, 24) : beat ? Color(30, 38, 43) : Color(40, 49, 55));
+        }
+        static const char* const names[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+        char b[96];
+        if (showGhosts) for (const vr::Note& n : ghostNotes)
+            rect(xOf(n.start) + 1, yOf(n.key) + 1, std::max(2.f, n.len * pxTick - 2), rowH - 3, Color(132, 150, 160, 0.45f), 2);
+        for (const vr::Note& n : cur()) {
+            const float x = xOf(n.start), w = n.len * pxTick, y = yOf(n.key);
+            if (x > W || x + w < kKeys || y > gb || y + rowH < gt) continue;
+            rect(x + 1, y + 1, std::max(2.f, w - 2), rowH - 3, n.sel ? Color(244, 158, 132) : Color(160, 214, 180), 2);
+            rect(x + w - 4, y + 3, 2, rowH - 7, n.sel ? Color(168, 84, 62) : Color(84, 134, 106));
+            if (w > 30) {
+                std::snprintf(b, sizeof b, "%s%d", names[n.key % 12], n.key / 12);
+                label(x + 6, y + rowH / 2, b, n.sel ? Color(66, 26, 16) : Color(24, 44, 34), 11);
+            }
+        }
+        if (drag == Scrub) {
+            const float lx = float(std::max(mouseX, double(kKeys)));
+            beginPath();
+            this->UI::rect(lx - 9, gt, 18, gb - gt);
+            fillPaint(boxGradient(lx - 1, gt - 40, 2, gb - gt + 80, 1, 16, Color(110, 224, 150, 0.55f), Color(110, 224, 150, 0.f)));
+            fill();
+            rect(lx - 1, gt, 2, gb - gt, Color(170, 240, 190));
+            if (showGhosts) for (const vr::Note& n : ghostNotes) if (scrubTick >= n.start && scrubTick < n.start + n.len) outline(n);
+            for (const vr::Note& n : scrubbed) outline(n);
+        }
+        if (drag == Marquee && moved) {
+            const float x0 = float(std::min(downX, mouseX)), y0 = float(std::min(downY, mouseY));
+            rect(x0, y0, float(std::abs(mouseX - downX)), float(std::abs(mouseY - downY)), Color(244, 158, 132, 0.18f));
+        }
+        if (playPos >= 0) rect(xOf(int(playPos)), gt, 2, gb - gt, Color(232, 126, 58));
+        restore();
+
+        save();
+        scissor(kKeys, kTop, W - kKeys, kRuler);
+        rect(kKeys, kTop, W - kKeys, kRuler, Color(30, 37, 41));
+        const int every = 384 * pxTick >= 40 ? 1 : 4;
+        for (int bar = std::max(0, tickAt(kKeys) / 384 / every * every); xOf(bar * 384) < W; bar += every) {
+            std::snprintf(b, sizeof b, "%d", bar + 1);
+            label(xOf(bar * 384) + 5, kTop + kRuler / 2, b, dim, 12);
+        }
+        restore();
+
+        const int hoverKey = mouseY >= gt && mouseY < gb ? keyAt(mouseY) : -1;
+        save();
+        scissor(0, gt, kKeys, gb - gt);
+        for (int k = 0; k < 128; ++k) {
+            const float y = yOf(k);
+            if (y > gb || y + rowH < gt) continue;
+            const bool bl = black[k % 12];
+            const bool hover = k == previewKey || (drag == Scrub ? std::any_of(scrubbed.begin(), scrubbed.end(),
+                [k](const vr::Note& n) { return n.key == k; }) : k == hoverKey);
+            rect(0, y, kKeys - 1, rowH - 1, hover ? Color(232, 126, 58) : bl ? Color(32, 36, 39) : Color(214, 219, 221));
+            if (k % 12 == 0) { // FL calls MIDI 60 "C5"
+                std::snprintf(b, sizeof b, "C%d", k / 12);
+                label(kKeys - 8, y + rowH / 2, b, Color(50, 58, 63), 11, ALIGN_RIGHT | ALIGN_MIDDLE);
+            }
+        }
+        restore();
+
+        rect(0, 0, W, kTop, Color(48, 57, 63));
+        button(bSend, "Send to FL", false, true);
+        button(bAuto, autoSend ? "Auto: on" : "Auto: off", autoSend);
+        button(bFl, phase == Arming ? "Cancel" : "Connect to FL", phase == Arming);
+        static const char* const tools[6] = {"Draw", "Paint", "Erase", "Slice", "Select", "Play"};
+        for (int i = 0; i < 6; ++i) button(toolButton(i), tools[i], tool == i);
+        button(bGhosts, showGhosts ? "Ghosts: on" : "Ghosts: off", showGhosts);
+        std::snprintf(b, sizeof b, "Snap: %s", kSnaps[snap].name);
+        button(bSnap, b, false);
+        std::snprintf(b, sizeof b, "Pattern %d", pattern);
+        label(W - 14, 22, b, ink, 14, ALIGN_RIGHT | ALIGN_MIDDLE);
+
+        rect(0, gb, W, kFoot, Color(30, 37, 41));
+        const bool notYet = phase == Idle && !warn && unsent();
+        label(12, gb + kFoot / 2, !notYet ? status.c_str() : armed ? "Not in the pattern yet."
+              : "Not in the pattern yet. Press \"Connect to FL\" first.",
+              warn || notYet ? Color(244, 170, 110) : dim, 12);
+        if (card) drawCard();
+    }
+    DISTRHO_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(VocalRollUI)
+};
+bool VocalRollUI::armed = false, VocalRollUI::arming = false, VocalRollUI::cardClosed = false, VocalRollUI::autoSend = true;
+vr::Notes VocalRollUI::clipboard;
+
+UI* createUI() { return new VocalRollUI(); }
+
+END_NAMESPACE_DISTRHO
