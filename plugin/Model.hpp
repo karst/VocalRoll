@@ -3,6 +3,8 @@
 #pragma once
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
@@ -12,22 +14,54 @@ namespace vr {
 
 constexpr int kPPQ = 96; // ticks per quarter note inside the plugin
 constexpr int kMaxPattern = 999;
+constexpr int kMaxId = 63;
+
+// FL stores velocity in steps of 1/128; ids use every second one, so a rounding
+// error of one on the way to the plugin does no harm.
+inline int idFromVelocity(int midiVelocity) { return (midiVelocity + 1) / 2; }
 
 struct Note {
     int start, len, key;
     bool sel; // selected in the editor; not saved and ignored when comparing
-    Note(int s = 0, int l = 0, int k = 0, bool selected = false) : start(s), len(l), key(k), sel(selected) {}
+    int id;   // 1..kMaxId, sent to FL as the note's velocity, so that the note FL
+              // plays can be traced back to this one and its lyric. 0 = not given yet
+    std::string lyric;
+    Note(int s = 0, int l = 0, int k = 0, bool selected = false, const std::string& ly = "a", int i = 0)
+        : start(s), len(l), key(k), sel(selected), id(i), lyric(ly) {}
     bool operator<(const Note& o) const {
         if (start != o.start) return start < o.start;
         if (key != o.key) return key < o.key;
         return len < o.len;
     }
-    bool operator==(const Note& o) const { return start == o.start && len == o.len && key == o.key; }
+    // Same note as far as FL is concerned: a new lyric needs no update there.
+    bool operator==(const Note& o) const { return start == o.start && len == o.len && key == o.key && id == o.id; }
+    bool samePlace(const Note& o) const { return start == o.start && len == o.len && key == o.key; }
 };
 using Notes = std::vector<Note>;
 using Patterns = std::map<int, Notes>;
 
-// "1:0,96,60;96,96,62|2:0,48,64"
+// Lyrics may hold any character, so the few that the format uses are escaped.
+inline std::string escape(const std::string& s) {
+    std::string out;
+    char b[4];
+    for (unsigned char c : s)
+        if (c < 33 || c == ',' || c == ';' || c == '|' || c == ':' || c == '%' || c == 127) {
+            std::snprintf(b, sizeof b, "%%%02X", c);
+            out += b;
+        } else out += char(c);
+    return out;
+}
+inline std::string unescape(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned v;
+        if (s[i] == '%' && i + 2 < s.size() && std::sscanf(s.c_str() + i + 1, "%2x", &v) == 1) { out += char(v); i += 2; }
+        else out += s[i];
+    }
+    return out;
+}
+
+// "1:0,96,60,la,5;96,96,62,le,1|2:0,48,64" (lyric and id are missing in old projects)
 inline std::string serialize(const Patterns& ps) {
     std::string out;
     char b[64];
@@ -37,8 +71,8 @@ inline std::string serialize(const Patterns& ps) {
         out += std::to_string(p.first) + ':';
         bool first = true;
         for (const Note& n : p.second) {
-            std::snprintf(b, sizeof b, "%s%d,%d,%d", first ? "" : ";", n.start, n.len, n.key);
-            out += b;
+            std::snprintf(b, sizeof b, "%s%d,%d,%d,", first ? "" : ";", n.start, n.len, n.key);
+            out += b + escape(n.lyric) + ',' + std::to_string(n.id);
             first = false;
         }
     }
@@ -52,10 +86,19 @@ inline Patterns parse(const char* s) {
         if (std::sscanf(s, "%d:%n", &pat, &used) != 1 || used == 0) break;
         s += used;
         Notes ns;
-        Note n;
-        while (std::sscanf(s, "%d,%d,%d%n", &n.start, &n.len, &n.key, &used) == 3) {
-            if (n.start >= 0 && n.len > 0 && n.key >= 0 && n.key < 128) ns.push_back(n);
+        for (;;) {
+            Note n;
+            if (std::sscanf(s, "%d,%d,%d%n", &n.start, &n.len, &n.key, &used) != 3) break;
             s += used;
+            used = 0;
+            if (*s == ',') {
+                const char* const e = s + 1 + std::strcspn(s + 1, ",;|");
+                n.lyric = unescape(std::string(s + 1, e));
+                s = e;
+                if (*s == ',') { n.id = std::atoi(s + 1); s += 1 + std::strspn(s + 1, "0123456789"); }
+                if (n.id < 0 || n.id > kMaxId) n.id = 0;
+            }
+            if (n.start >= 0 && n.len > 0 && n.key >= 0 && n.key < 128) ns.push_back(n);
             if (*s != ';') break;
             ++s;
         }
@@ -68,9 +111,9 @@ inline Patterns parse(const char* s) {
 
 inline std::string pyList(const Notes& ns) {
     std::string out = "[";
-    char b[64];
+    char b[80];
     for (const Note& n : ns) {
-        std::snprintf(b, sizeof b, "(%d,%d,%d),", n.start, n.len, n.key);
+        std::snprintf(b, sizeof b, "(%d,%d,%d,%d),", n.start, n.len, n.key, n.id);
         out += b;
     }
     return out + "]";
@@ -125,7 +168,7 @@ def run():
         n.number = number
         n.time = time
         n.length = length
-        n.velocity = 0.8
+        n.velocity = t[3] * 2 / 128.0 if t[3] else 0.8
         score.addNote(n)
     if CONNECTING:
         message("VocalRoll is connected. Close this piano roll to go back.")
@@ -146,7 +189,24 @@ inline void removeSelected(Notes& ns) {
 }
 inline void tidy(Notes& ns) { // sorted, no exact doubles
     std::stable_sort(ns.begin(), ns.end());
-    ns.erase(std::unique(ns.begin(), ns.end()), ns.end());
+    ns.erase(std::unique(ns.begin(), ns.end(), [](const Note& a, const Note& b) { return a.samePlace(b); }), ns.end());
+}
+// No two notes of the same pitch may share an id, in any pattern. The current
+// pattern gives way, because its notes are about to be sent to FL anyway.
+// (With more than 63 notes of one pitch, ids repeat and the timing decides.)
+inline void assignIds(Patterns& ps, int current) {
+    int used[128][kMaxId + 1] = {};
+    for (const auto& p : ps)
+        if (p.first != current) for (const Note& n : p.second) ++used[n.key][n.id];
+    for (Note& n : ps[current]) {
+        if (n.id && used[n.key][n.id]) n.id = 0;
+        ++used[n.key][n.id];
+    }
+    for (Note& n : ps[current]) {
+        if (n.id) continue;
+        n.id = int(std::min_element(used[n.key] + 1, used[n.key] + kMaxId + 1) - used[n.key]);
+        ++used[n.key][n.id];
+    }
 }
 // Moves the targets as one block; the block stops at the edges.
 inline void shift(Notes& ns, int ticks, int keys, bool selectedOnly = false) {
@@ -187,14 +247,14 @@ inline void duplicate(Notes& ns, int s) {
     from = from / s * s;
     const int by = (to - from + s - 1) / s * s;
     Notes copy;
-    for (Note& n : ns) if (n.sel) { copy.push_back(Note(n.start + by, n.len, n.key, true)); n.sel = false; }
+    for (Note& n : ns) if (n.sel) { copy.push_back(Note(n.start + by, n.len, n.key, true, n.lyric)); n.sel = false; }
     ns.insert(ns.end(), copy.begin(), copy.end());
 }
 inline bool slice(Notes& ns, int i, int at) {
     const Note n = ns[i];
     if (at <= n.start || at >= n.start + n.len) return false;
     ns[i].len = at - n.start;
-    ns.push_back(Note(at, n.start + n.len - at, n.key, n.sel));
+    ns.push_back(Note(at, n.start + n.len - at, n.key, n.sel, "-")); // held on
     return true;
 }
 
