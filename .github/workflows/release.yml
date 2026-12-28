@@ -1,16 +1,11 @@
 name: Release
-# Every push: builds, to see that it works.
-# "Run workflow" (Actions > Release): builds and publishes the version in
-# plugin/Version.h. Every VocalRoll then offers it as an update.
+# Every push to main is built and tested. If plugin/Version.h has a new version,
+# it is also published as a pre-release, which VocalRolls with "Early versions"
+# switched on will offer. The "Make stable" workflow offers it to everyone.
 on:
   push:
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      notes:
-        description: What is new?
-        required: true
-        default: Improvements and fixes.
+concurrency: release
 permissions:
   contents: read
 jobs:
@@ -46,7 +41,6 @@ jobs:
             out/VocalRoll-update.zip
           if-no-files-found: error
   publish:
-    if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -57,10 +51,14 @@ jobs:
         with:
           name: VocalRoll
           path: out
-      - name: Publish
+      - name: Publish as pre-release, if the version is new
         env:
           GH_TOKEN: ${{ github.token }}
-          NOTES: ${{ inputs.notes }}
         run: |
           VERSION=$(sed -n 's/^#define VR_VERSION "\(.*\)"$/\1/p' plugin/Version.h)
-          gh release create "v$VERSION" out/VocalRoll-Setup.exe out/VocalRoll-update.zip --target "$GITHUB_SHA" --title "VocalRoll $VERSION" --notes "$NOTES"
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "v$VERSION is already published; nothing to do."
+            exit 0
+          fi
+          git log -1 --pretty=%B > /tmp/notes.txt
+          gh release create "v$VERSION" out/VocalRoll-Setup.exe out/VocalRoll-update.zip --prerelease --target "$GITHUB_SHA" --title "VocalRoll $VERSION" --notes-file /tmp/notes.txt

@@ -96,11 +96,22 @@ inline bool httpGet(const std::string& url, std::string& out, size_t limit, cons
 class Updater {
 public:
     enum State { Unknown, Checking, UpToDate, Available, Downloading, Ready, Failed };
-    struct Info { State state = Unknown; std::string version, message; int percent = 0; bool needsRestart = false; };
+    struct Info { State state = Unknown; std::string version, message; int percent = 0; bool needsRestart = false, early = false, foundEarly = false; };
 
     static Updater& get() { static Updater* const u = new Updater; return *u; } // never destroyed: its thread may outlive the window
 
     Info info() { std::lock_guard<std::mutex> l(mutex); return now; }
+    // Early versions are the pre-releases on GitHub: newer, less tested.
+    void setEarly(bool on) {
+        {
+            std::lock_guard<std::mutex> l(mutex);
+            if (working) return;
+            now.early = on;
+            saveFile(utf8(settingsFile()), on ? "early=1\n" : "early=0\n");
+            if (now.state == Ready) return; // already on this computer
+        }
+        check(true);
+    }
     // Once per FL session by itself, or whenever the user clicks.
     void check(bool asked) {
         std::lock_guard<std::mutex> l(mutex);
@@ -127,6 +138,10 @@ private:
     bool working = false, installing = false;
     Worker* worker = nullptr;
 
+    Updater() {
+        Bytes b;
+        if (readFile(utf8(settingsFile()), b)) now.early = std::string(b.begin(), b.end()).find("early=1") != std::string::npos;
+    }
     void start(bool install) { // mutex held
         working = true; installing = install;
         delete worker; // the previous job is over
@@ -136,34 +151,45 @@ private:
         std::lock_guard<std::mutex> l(mutex);
         now.state = s; now.message = message; working = false;
     }
-    static std::string releases() {
+    static std::string releases(bool early) {
 #ifndef _WIN32
-        if (const char* const e = std::getenv("VR_UPDATE_URL")) return e;
+        if (const char* const e = std::getenv(early ? "VR_UPDATE_URL_EARLY" : "VR_UPDATE_URL")) return e;
 #endif
-        return "https://api.github.com/repos/karst/VocalRoll/releases/latest";
+        // "latest" leaves out pre-releases; the list has both
+        return std::string("https://api.github.com/repos/karst/VocalRoll/releases") + (early ? "?per_page=20" : "/latest");
     }
     static bool trusted(const std::string& u) {
 #ifndef _WIN32
-        if (std::getenv("VR_UPDATE_URL")) return true;
+        if (std::getenv("VR_UPDATE_URL") || std::getenv("VR_UPDATE_URL_EARLY")) return true;
 #endif
         static const std::string ours = "https://github.com/karst/VocalRoll/releases/download/";
         return u.compare(0, ours.size(), ours) == 0;
     }
     void work() {
         if (installing) return download();
+        bool early;
+        { std::lock_guard<std::mutex> l(mutex); early = now.early; }
         std::string text;
-        if (!httpGet(releases(), text, 4 << 20, [](int) {})) return finish(Failed, "Couldn't check for updates");
         Json j;
+        if (!httpGet(releases(early), text, 8 << 20, [](int) {})) return finish(Failed, "Couldn't check for updates");
         const char* p = text.data();
         if (!Json::parse(p, p + text.size(), j)) return finish(Failed, "Couldn't check for updates");
-        const std::string tag = j["tag_name"].text, version = !tag.empty() && tag[0] == 'v' ? tag.substr(1) : tag;
-        if (versionNumber(version) <= versionNumber(VR_VERSION)) return finish(UpToDate);
-        for (const Json& a : j["assets"].list)
-            if (a["name"].text == "VocalRoll-update.zip" && trusted(a["browser_download_url"].text) && a["digest"].text.compare(0, 7, "sha256:") == 0) {
-                { std::lock_guard<std::mutex> l(mutex); now.version = version; url = a["browser_download_url"].text; digest = a["digest"].text.substr(7); }
-                return finish(Available);
-            }
-        finish(UpToDate); // a release without an update file is not for us
+        if (j.type != Json::List) { Json one; std::swap(one, j); j.type = Json::List; j.list.push_back(one); }
+        long best = versionNumber(VR_VERSION);
+        bool found = false;
+        for (const Json& r : j.list) {
+            const std::string tag = r["tag_name"].text, version = !tag.empty() && tag[0] == 'v' ? tag.substr(1) : tag;
+            if (versionNumber(version) <= best) continue;
+            for (const Json& a : r["assets"].list)
+                if (a["name"].text == "VocalRoll-update.zip" && trusted(a["browser_download_url"].text) && a["digest"].text.compare(0, 7, "sha256:") == 0) {
+                    std::lock_guard<std::mutex> l(mutex);
+                    now.version = version; now.foundEarly = r["prerelease"].yes;
+                    url = a["browser_download_url"].text; digest = a["digest"].text.substr(7);
+                    best = versionNumber(version);
+                    found = true;
+                }
+        }
+        finish(found ? Available : UpToDate);
     }
     void download() {
         std::string data, version, from, expected;

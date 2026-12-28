@@ -132,6 +132,7 @@ inline Song readVsqx(const std::string& text) {
 struct Json {
     enum Type { Null, Number, Text, List, Object } type = Null;
     double number = 0;
+    bool yes = false; // for "true"
     std::string text;
     std::vector<Json> list;
     std::map<std::string, Json> fields;
@@ -178,7 +179,8 @@ struct Json {
         const char* const s = p;
         while (p < end && !std::strchr(",]} \t\r\n", *p)) ++p;
         if (p == s) return false;
-        out.type = (*s >= '0' && *s <= '9') || *s == '-' ? Number : Null; // true/false/null aren't needed
+        out.type = (*s >= '0' && *s <= '9') || *s == '-' ? Number : Null; // false and null
+        out.yes = std::string(s, p) == "true";
         out.number = std::atof(std::string(s, p).c_str());
         return true;
     }

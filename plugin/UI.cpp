@@ -280,7 +280,7 @@ protected:
             voiceAt = t;
             voice = core.voice.getInfo();
             const vr::Updater::Info u = vr::Updater::get().info();
-            const bool changed = u.state != update.state || u.percent != update.percent;
+            const bool changed = u.state != update.state || u.percent != update.percent || u.early != update.early;
             if (u.state == vr::Updater::Ready && (update.state == vr::Updater::Downloading || update.state == vr::Updater::Available)) updateMenu = !listOpen() && !card && editing < 0;
             if (u.state == vr::Updater::Failed && u.state != update.state) sender.log("update: " + u.message);
             update = u;
@@ -408,9 +408,14 @@ protected:
             out.push_back({"2.  Choose File > Copy to MIDI clipboard. Your notes then appear here.", ""});
             out.push_back({"Open FL's piano roll", ""});
         } else if (updateMenu) {
-            out.push_back({"Restart FL Studio now (FL asks you to save first)", ""});
-            if (!update.needsRestart) out.push_back({"Later: it starts when you save and reopen your project", ""});
-            else out.push_back({"Later: it starts the next time you open FL", ""});
+            if (update.state == vr::Updater::Ready) {
+                out.push_back({"Restart FL Studio now (FL asks you to save first)", ""});
+                if (!update.needsRestart) out.push_back({"Later: it starts when you save and reopen your project", ""});
+                else out.push_back({"Later: it starts the next time you open FL", ""});
+            } else {
+                out.push_back({"Check for updates now", ""});
+                out.push_back({"Early versions: newer, but less tested", update.early ? "ON" : "off"});
+            }
         } else if (voiceMenu) {
             for (const Installed& v : installed) out.push_back({v.name, ""});
             out.push_back({"Add a voicebank from a ZIP file...", ""});
@@ -430,7 +435,11 @@ protected:
         }
         if (updateMenu) {
             updateMenu = false;
-            if (i == 0 && !vr::restartFl()) say("Couldn't restart FL. Close it and start it again yourself.", true);
+            if (update.state != vr::Updater::Ready) {
+                if (i == 0) vr::Updater::get().check(true);
+                else vr::Updater::get().setEarly(!update.early);
+                voiceAt = 0;
+            } else if (i == 0 && !vr::restartFl()) say("Couldn't restart FL. Close it and start it again yourself.", true);
             return repaint();
         }
         if (!voiceMenu) return useTrack(i);
@@ -524,10 +533,11 @@ protected:
     std::string updateText() const {
         switch (update.state) {
         case vr::Updater::Checking: return "Checking for updates...";
-        case vr::Updater::Available: return "Update to " + update.version;
+        case vr::Updater::Available: return "Update to " + update.version + (update.foundEarly ? " (early)" : "");
         case vr::Updater::Downloading: return "Downloading " + std::to_string(update.percent) + "%";
         case vr::Updater::Ready: return update.version + " is ready";
         case vr::Updater::Failed: return update.message;
+        case vr::Updater::UpToDate: return "VocalRoll " VR_VERSION " is up to date";
         default: return "VocalRoll " VR_VERSION;
         }
     }
@@ -728,8 +738,7 @@ protected:
         if (editing >= 0) finishLyric(true);
         if (y >= getHeight() - kFoot && x >= updateX()) { // the version, bottom right
             if (update.state == vr::Updater::Available) vr::Updater::get().install();
-            else if (update.state == vr::Updater::Ready) updateMenu = true;
-            else vr::Updater::get().check(true);
+            else if (update.state != vr::Updater::Checking && update.state != vr::Updater::Downloading) updateMenu = true;
             repaint();
             return true;
         }
@@ -1030,7 +1039,7 @@ protected:
         const float x = cardX(), y = kTop + 12;
         rect(0, 0, getWidth(), getHeight(), Color(16, 21, 24, 0.6f));
         rect(x, y, kCardW, 66 + list.size() * 26, Color(48, 57, 63), 6);
-        label(x + 24, y + 28, handMenu ? "Get the notes from FL" : updateMenu ? ("VocalRoll " + update.version + " is ready").c_str() : voiceMenu ? "Who should sing?" : "Which track do you want in this pattern?", Color(232, 237, 239), 16);
+        label(x + 24, y + 28, handMenu ? "Get the notes from FL" : updateMenu ? (update.state == vr::Updater::Ready ? "VocalRoll " + update.version + " is ready" : std::string("VocalRoll " VR_VERSION)).c_str() : voiceMenu ? "Who should sing?" : "Which track do you want in this pattern?", Color(232, 237, 239), 16);
         for (int i = 0; i < int(list.size()); ++i) {
             const bool hot = mouseX >= x && mouseX < x + kCardW && mouseY >= rowY(i) && mouseY < rowY(i) + 26;
             const bool now = voiceMenu && i < int(installed.size()) && installed[i].folder == voice.folder;

@@ -1,0 +1,27 @@
+name: Make stable
+# Actions > Make stable > Run workflow: turns a pre-release into the official
+# version. The files stay the same; every VocalRoll then offers it.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, such as 0.7.2. Leave empty for the newest pre-release.
+        required: false
+permissions:
+  contents: write
+jobs:
+  stable:
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          TAG="v${VERSION#v}"
+          if [ -z "$VERSION" ]; then
+            TAG=$(gh release list --limit 50 --json tagName,isPrerelease,isDraft --jq '.[] | select(.isPrerelease and (.isDraft | not)) | .tagName' | sort -V | tail -1)
+          fi
+          [ -n "$TAG" ] || { echo "There is no pre-release."; exit 1; }
+          gh release edit "$TAG" --prerelease=false --latest
+          echo "$TAG is now the stable version."

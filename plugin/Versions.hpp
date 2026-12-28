@@ -52,6 +52,16 @@ inline Path versionsFolder(bool create = false) {
 #endif
 }
 
+// The user's own settings, the same in every project.
+inline Path settingsFile() {
+#ifdef _WIN32
+    const Path v = versionsFolder(true);
+    return v.empty() ? v : v.substr(0, v.find_last_of(L'\\')) + L"\\settings.txt";
+#else
+    return versionsFolder() + "-settings.txt";
+#endif
+}
+
 struct FoundCore { long number; std::string version; Path path; };
 
 inline void addIfCore(std::vector<FoundCore>& out, const std::string& version, const Path& path) {

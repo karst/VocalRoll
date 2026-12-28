@@ -20,8 +20,9 @@ voices only work in Yamaha's software.
 Needs `g++-mingw-w64-x86-64`, `nsis`, and DPF with its submodule cloned to `DPF/`
 (tested with commit `b2db699be0a10fb06690313ac5e097bfb4fe5d66`). Then: `./build.sh`
 
-To release: raise the version in `plugin/Version.h`, push, then choose **Actions >
-Release > Run workflow** on GitHub. Every VocalRoll then offers the update.
+To release: raise the version in `plugin/Version.h` and push. GitHub builds, tests
+and publishes it as a pre-release, offered to everyone who switched on "Early
+versions" in VocalRoll. **Actions > Make stable > Run workflow** offers it to all.
 
 ## License
 
