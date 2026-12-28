@@ -37,6 +37,16 @@ inline std::vector<std::wstring> settingsDirs() {
     return out;
 }
 
+inline std::vector<std::string> scriptFolders() { // the same, as UTF-8
+    std::vector<std::string> out;
+    for (const std::wstring& w : settingsDirs()) {
+        std::string s(WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr), 0);
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), &s[0], int(s.size()), nullptr, nullptr);
+        out.push_back(s);
+    }
+    return out;
+}
+
 inline bool writeFile(const std::wstring& path, const std::string& text) {
     const HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -271,6 +281,7 @@ class Worker {
     }
 public:
     Worker(void (*f)(void*), void* a) : fn(f), arg(a) { thread = CreateThread(nullptr, 0, entry, this, 0, nullptr); }
+    ~Worker() { if (thread) CloseHandle(thread); } // after join(), or when the job is known to be over
     void join() {
         if (!thread) return;
         while (MsgWaitForMultipleObjects(1, &thread, FALSE, INFINITE, QS_SENDMESSAGE) == WAIT_OBJECT_0 + 1) {
@@ -284,6 +295,41 @@ public:
 inline void sleepMs(int ms) { Sleep(DWORD(ms)); }
 
 enum Pick { PickNothing, PickSong, PickFolder, SaveUst, SaveVsqx, PickZip };
+// Remembered until FL closes, also by a newer version of this plugin.
+inline void remember(const char* name) { SetEnvironmentVariableA(name, "1"); }
+inline bool remembered(const char* name) { char b[4]; return GetEnvironmentVariableA(name, b, 4) > 0; }
+
+inline BOOL CALLBACK findFl(HWND h, LPARAM p) {
+    DWORD pid = 0;
+    wchar_t c[64] = L"";
+    GetWindowThreadProcessId(h, &pid);
+    GetClassNameW(h, c, 64);
+    if (pid != GetCurrentProcessId() || wcscmp(c, L"TFruityLoopsMainForm") != 0) return TRUE;
+    *reinterpret_cast<HWND*>(p) = h;
+    return FALSE;
+}
+// Asks FL to close, exactly like clicking its X, so FL offers to save. A small
+// program next to this one waits for that and then starts FL again.
+inline bool restartFl() {
+    HWND fl = nullptr;
+    EnumWindows(findFl, reinterpret_cast<LPARAM>(&fl));
+    HMODULE self = nullptr;
+    wchar_t own[2048] = L"", exe[2048] = L"";
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&restartFl), &self);
+    if (!fl || !GetModuleFileNameW(self, own, 2048) || !GetModuleFileNameW(nullptr, exe, 2048)) return false;
+    std::wstring tool = own;
+    tool = tool.substr(0, tool.find_last_of(L'\\')) + L"\\VocalRoll-restart.exe";
+    std::wstring line = L"\"" + tool + L"\" " + std::to_wstring(GetCurrentProcessId()) + L" \"" + exe + L"\"";
+    STARTUPINFOW si = {};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(tool.c_str(), &line[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    PostMessageW(fl, WM_CLOSE, 0, 0);
+    return true;
+}
+
 // The normal File Explorer window, set to choose a folder. Windows remembers the
 // last place per `kVoicebanks`, so it doesn't mix with FL's own file windows.
 inline bool pickFolder(HWND owner, const std::string& startIn, wchar_t* path, size_t size) {
@@ -386,6 +432,7 @@ class Worker {
     std::thread t;
 public:
     Worker(void (*f)(void*), void* a) : t(f, a) {}
+    ~Worker() { if (t.joinable()) t.detach(); }
     void join() { if (t.joinable()) t.join(); }
 };
 inline void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
@@ -395,6 +442,10 @@ inline std::string pickFile(Pick what, unsigned long, const std::string&) { // t
     const char* const v = std::getenv(names[what]);
     return v ? v : "";
 }
+inline std::vector<std::string> scriptFolders() { const char* const e = std::getenv("VR_SETTINGS"); return e ? std::vector<std::string>(1, e) : std::vector<std::string>(); }
+inline void remember(const char* name) { setenv(name, "1", 1); }
+inline bool remembered(const char* name) { return std::getenv(name) != nullptr; }
+inline bool restartFl() { return false; }
 inline std::vector<std::string> japaneseFonts() { return {"/usr/share/fonts/truetype/vlgothic/VL-Gothic-Regular.ttf"}; }
 } // namespace vr
 #endif

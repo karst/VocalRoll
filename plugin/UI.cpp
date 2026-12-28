@@ -1,6 +1,7 @@
 #include "DistrhoUI.hpp"
 #include "Core.hpp"
 #include "Songs.hpp"
+#include "Update.hpp"
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -60,7 +61,8 @@ class VocalRollUI : public UI {
     bool dialogOpen = false;
     struct Installed { std::string folder, name; };
     std::vector<Installed> installed; // voices unpacked from a ZIP earlier
-    bool voiceMenu = false;
+    bool voiceMenu = false, updateMenu = false;
+    vr::Updater::Info update;
     vr::Song song;             // opened, waiting for the user to choose a track
     int editing = -1;          // the note whose lyric is being typed
     std::string typed;
@@ -87,12 +89,15 @@ public:
         if (arming) { // the helper reopened this window after FL's piano roll closed
             arming = false;
             armed = true;
+            vr::remember("VOCALROLL_CONNECTED");
         }
         sender.log(std::string("window opened") + (armed ? ", connected" : ", not connected yet")
                    + (sender.isBusy() ? ", send under way" : ""));
         if (sender.isBusy()) phase = Sending;
         else setParam(kRequest, 0); // a project saved mid-send must not start one
         editedAt = now();
+        armed = armed || vr::remembered("VOCALROLL_CONNECTED");
+        vr::Updater::get().check(false);
     }
 
     ~VocalRollUI() override {
@@ -127,6 +132,7 @@ protected:
             phase = Idle; // the helper saw FL's piano roll close
             arming = false;
             armed = true;
+            vr::remember("VOCALROLL_CONNECTED");
             editedAt = now();
             sender.log("back from connecting");
             say("Back from FL's piano roll. No notes in the pattern? Press \"Connect to FL\" and run the script again.");
@@ -224,6 +230,12 @@ protected:
         if (t - voiceAt > 0.2) {
             voiceAt = t;
             voice = core.voice.getInfo();
+            const vr::Updater::Info u = vr::Updater::get().info();
+            const bool changed = u.state != update.state || u.percent != update.percent;
+            if (u.state == vr::Updater::Ready && (update.state == vr::Updater::Downloading || update.state == vr::Updater::Available)) updateMenu = !listOpen() && !card && editing < 0;
+            if (u.state == vr::Updater::Failed && u.state != update.state) sender.log("update: " + u.message);
+            update = u;
+            if (changed) repaint();
             if (editing >= 0) repaint(); // blinking caret
             const std::string line = voiceLine();
             if (line != voiceShown) { voiceShown = line; sender.log("voice: " + voice.name + " - " + line); repaint(); }
@@ -319,7 +331,11 @@ protected:
     struct Row { std::string text, side; };
     std::vector<Row> rows() const {
         std::vector<Row> out;
-        if (voiceMenu) {
+        if (updateMenu) {
+            out.push_back({"Restart FL Studio now (FL asks you to save first)", ""});
+            if (!update.needsRestart) out.push_back({"Later: it starts when you save and reopen your project", ""});
+            else out.push_back({"Later: it starts the next time you open FL", ""});
+        } else if (voiceMenu) {
             for (const Installed& v : installed) out.push_back({v.name, ""});
             out.push_back({"Add a voicebank from a ZIP file...", ""});
             out.push_back({"Use a voicebank folder...", ""});
@@ -329,9 +345,14 @@ protected:
         }
         return out;
     }
-    bool listOpen() const { return voiceMenu || !song.tracks.empty(); }
-    void closeList() { voiceMenu = false; song = vr::Song(); repaint(); }
+    bool listOpen() const { return voiceMenu || updateMenu || !song.tracks.empty(); }
+    void closeList() { voiceMenu = updateMenu = false; song = vr::Song(); repaint(); }
     void chooseRow(int i) {
+        if (updateMenu) {
+            updateMenu = false;
+            if (i == 0 && !vr::restartFl()) say("Couldn't restart FL. Close it and start it again yourself.", true);
+            return repaint();
+        }
         if (!voiceMenu) return useTrack(i);
         voiceMenu = false;
         const int n = int(installed.size());
@@ -416,6 +437,17 @@ protected:
     bool onEdge(int i, double x) {
         const vr::Note& n = cur()[i];
         return x > xOf(n.start + n.len) - std::min(9.f, n.len * pxTick / 3);
+    }
+    float updateX() const { return getWidth() - 190; }
+    std::string updateText() const {
+        switch (update.state) {
+        case vr::Updater::Checking: return "Checking for updates...";
+        case vr::Updater::Available: return "Update to " + update.version;
+        case vr::Updater::Downloading: return "Downloading " + std::to_string(update.percent) + "%";
+        case vr::Updater::Ready: return update.version + " is ready";
+        case vr::Updater::Failed: return update.message;
+        default: return "VocalRoll " VR_VERSION;
+        }
     }
     float cardX() const { return std::floor((getWidth() - kCardW) / 2); }
     float cardY() const { return std::floor((getHeight() - kCardH) / 2); }
@@ -551,6 +583,13 @@ protected:
             return true;
         }
         if (editing >= 0) finishLyric(true);
+        if (y >= getHeight() - kFoot && x >= updateX()) { // the version, bottom right
+            if (update.state == vr::Updater::Available) vr::Updater::get().install();
+            else if (update.state == vr::Updater::Ready) updateMenu = true;
+            else vr::Updater::get().check(true);
+            repaint();
+            return true;
+        }
         if (y < kTop) { if ((y >= 8 && y <= 36) || (y >= 42 && y <= 70)) toolbar(e); return true; }
         downX = mouseX = x; downY = mouseY = y;
         const bool ctrl = e.mod & kModifierControl, shift = e.mod & kModifierShift;
@@ -829,7 +868,7 @@ protected:
         const float x = cardX(), y = kTop + 12;
         rect(0, 0, getWidth(), getHeight(), Color(16, 21, 24, 0.6f));
         rect(x, y, kCardW, 66 + list.size() * 26, Color(48, 57, 63), 6);
-        label(x + 24, y + 28, voiceMenu ? "Who should sing?" : "Which track do you want in this pattern?", Color(232, 237, 239), 16);
+        label(x + 24, y + 28, updateMenu ? ("VocalRoll " + update.version + " is ready").c_str() : voiceMenu ? "Who should sing?" : "Which track do you want in this pattern?", Color(232, 237, 239), 16);
         for (int i = 0; i < int(list.size()); ++i) {
             const bool hot = mouseX >= x && mouseX < x + kCardW && mouseY >= rowY(i) && mouseY < rowY(i) + 26;
             const bool now = voiceMenu && i < int(installed.size()) && installed[i].folder == voice.folder;
@@ -983,6 +1022,9 @@ protected:
         label(12, gb + kFoot / 2, !notYet ? status.c_str() : armed ? "Not in the pattern yet."
               : "Not in the pattern yet. Press \"Connect to FL\" first.",
               warn || notYet ? Color(244, 170, 110) : dim, 12);
+        const bool offer = update.state == vr::Updater::Available || update.state == vr::Updater::Ready;
+        rect(updateX(), gb, W - updateX(), kFoot, offer ? Color(232, 126, 58) : Color(30, 37, 41));
+        label(updateX() + 95, gb + kFoot / 2, updateText().c_str(), offer ? Color(24, 20, 16) : dim, 12, ALIGN_CENTER | ALIGN_MIDDLE);
         if (listOpen()) drawList();
         if (card) drawCard();
     }

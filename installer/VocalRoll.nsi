@@ -9,7 +9,7 @@ OutFile "${OUT}"
 RequestExecutionLevel admin
 InstallDir "$PROGRAMFILES64\VocalRoll"
 ShowInstDetails nevershow
-BrandingText "VocalRoll 0.6.2"
+BrandingText "VocalRoll ${VERSION}"
 
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VocalRoll"
 !define LOOPMIDI "$PROGRAMFILES32\Tobias Erichsen\loopMIDI\loopMIDI.exe"
@@ -72,17 +72,22 @@ Section
 
   ClearErrors
   SetOutPath "$COMMONFILES64\VST3\VocalRoll.vst3\Contents\x86_64-win"
-  File "${VST}"
+  Delete "$OUTDIR\VocalRoll-core-*.dll"
+  File "../out/VocalRoll.vst3"
+  File "/oname=VocalRoll-core-${VERSION}.dll" "../out/update/core.dll"
+  File "../out/update/VocalRoll-restart.exe"
+  ; Versions downloaded by the updater. Running the installer always gives a clean start.
+  RMDir /r "$LOCALAPPDATA\VocalRoll\versions"
   SetOutPath "$Settings\Hardware\VocalRoll"
   File "../fl/device_VocalRoll.py"
   SetOutPath "$Settings\Piano roll scripts"
-  File "/oname=VocalRoll Apply.pyscript" "${STUB}"
+  File "/oname=VocalRoll Apply.pyscript" "../out/update/VocalRoll Apply.pyscript"
   SetOutPath "$INSTDIR"
   File "../LICENSE"
   File "/oname=LICENSE-DPF.txt" "../third-party/DPF.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "${UNKEY}" "DisplayName" "VocalRoll (rough test)"
-  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "0.6.2"
+  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKLM "${UNKEY}" "FLSettings" "$Settings"
   WriteRegDWORD HKLM "${UNKEY}" "NoModify" 1
@@ -96,6 +101,9 @@ SectionEnd
 Section "Uninstall"
   ReadRegStr $Settings HKLM "${UNKEY}" "FLSettings"
   Delete "$COMMONFILES64\VST3\VocalRoll.vst3\Contents\x86_64-win\VocalRoll.vst3"
+  Delete "$COMMONFILES64\VST3\VocalRoll.vst3\Contents\x86_64-win\VocalRoll-core-*.dll"
+  Delete "$COMMONFILES64\VST3\VocalRoll.vst3\Contents\x86_64-win\VocalRoll-restart.exe"
+  RMDir /r "$LOCALAPPDATA\VocalRoll\versions"
   RMDir "$COMMONFILES64\VST3\VocalRoll.vst3\Contents\x86_64-win"
   RMDir "$COMMONFILES64\VST3\VocalRoll.vst3\Contents"
   RMDir "$COMMONFILES64\VST3\VocalRoll.vst3"

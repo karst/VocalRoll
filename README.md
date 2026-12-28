@@ -7,6 +7,8 @@ playlist. FL Studio itself is not modified.
 - `plugin/` – the VST3 plugin (C++, [DPF](https://github.com/DISTRHO/DPF))
 - `fl/` – the FL MIDI script that opens and closes windows for it
 - `installer/` – NSIS installer
+- `loader/` – the small file FL loads; it starts the newest installed version, so
+  updates don't need FL to close
 - `tests/` – tests that run without FL Studio
 
 It sings with UTAU voicebanks (Japanese CV and VCV, as a folder or ZIP), opens `.ust`, `.vsqx` and
@@ -17,6 +19,9 @@ voices only work in Yamaha's software.
 
 Needs `g++-mingw-w64-x86-64`, `nsis`, and DPF with its submodule cloned to `DPF/`
 (tested with commit `b2db699be0a10fb06690313ac5e097bfb4fe5d66`). Then: `./build.sh`
+
+To release: raise the version in `plugin/Version.h`, build, commit, push, and run
+`./release.sh "What is new"`. Every VocalRoll then offers the update.
 
 ## License
 

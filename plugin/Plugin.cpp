@@ -1,5 +1,7 @@
 #include "DistrhoPlugin.hpp"
 #include "Core.hpp"
+#include "Version.h"
+#include "Versions.hpp"
 #include <cmath>
 
 START_NAMESPACE_DISTRHO
@@ -29,7 +31,8 @@ protected:
     const char* getDescription() const override { return "Rough test: piano roll that writes FL notes"; }
     const char* getMaker() const override { return "VocalRoll"; }
     const char* getLicense() const override { return "MIT"; }
-    uint32_t getVersion() const override { return d_version(0, 6, 2); }
+    uint32_t getVersion() const override { const long v = vr::versionNumber(VR_VERSION);
+        return d_version(uint8_t(v / 1000000), uint8_t(v / 1000 % 1000), uint8_t(v % 1000)); }
 
     void initParameter(uint32_t i, Parameter& p) override {
         static const char* const names[] = {"VR Request", "VR Ready", "VR Pattern", "VR Position"};

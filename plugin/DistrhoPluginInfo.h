@@ -1,6 +1,9 @@
 #ifndef DISTRHO_PLUGIN_INFO_H_INCLUDED
 #define DISTRHO_PLUGIN_INFO_H_INCLUDED
-#define DISTRHO_PLUGIN_BRAND   "VocalRoll"
+#include "Version.h"
+// Only used to name the window class. Two versions can be loaded at once while
+// updating, and each must get its own window code.
+#define DISTRHO_PLUGIN_BRAND   "VocalRoll-" VR_VERSION
 #define DISTRHO_PLUGIN_NAME    "VocalRoll"
 #define DISTRHO_PLUGIN_URI     "urn:vocalroll:test"
 #define DISTRHO_PLUGIN_CLAP_ID "vocalroll.test"
