@@ -13,7 +13,7 @@ class VocalRollPlugin : public Plugin {
     static constexpr int kVoices = 8;
     Voice voices[kVoices];
     int nextVoice = 0;
-    float params[kParamCount] = {0, 0, 1, -1};
+    float params[kParamCount] = {0, 0, 1, -1, 0};
     String notes, owned, folder, options;
     // Tone notes wait here for the latency, like the sung ones do.
     struct Later { int64_t at; bool on; int key; };
@@ -35,8 +35,8 @@ protected:
         return d_version(uint8_t(v / 1000000), uint8_t(v / 1000 % 1000), uint8_t(v % 1000)); }
 
     void initParameter(uint32_t i, Parameter& p) override {
-        static const char* const names[] = {"VR Request", "VR Ready", "VR Pattern", "VR Position"};
-        static const float maxes[] = {3, 3, vr::kMaxPattern, 1e7f};
+        static const char* const names[] = {"VR Request", "VR Ready", "VR Pattern", "VR Position", "VR Seek"};
+        static const float maxes[] = {3, 3, vr::kMaxPattern, 1e7f, 1e6f};
         p.name = names[i];
         p.symbol = String(names[i]).replace(' ', '_');
         p.hints = i == kPlayPos ? kParameterIsOutput : (kParameterIsAutomatable | kParameterIsInteger);

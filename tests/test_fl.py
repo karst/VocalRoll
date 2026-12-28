@@ -12,8 +12,10 @@ class FL:
         self.params = {1: {"filler": 0.0, "VR Request": 0.0, "VR Ready": 0.0, "VR Pattern": 1/999}}
         self.editor = set(); self.stuck_title = None; self.log = []
     def modules(self):
-        m = {n: types.ModuleType(n) for n in ("channels", "patterns", "plugins", "ui")}
+        m = {n: types.ModuleType(n) for n in ("channels", "patterns", "plugins", "ui", "general", "transport")}
         c, p, u = m["channels"], m["plugins"], m["ui"]
+        m["general"].getRecPPQ = lambda: 480
+        m["transport"].setSongPos = lambda pos, mode: self.log.append((pos, mode))
         c.channelCount = lambda g: len(self.names)
         c.selectedChannel = lambda none, off, g: self.sel
         c.getChannelName = lambda i, g: self.names[i]
@@ -88,6 +90,14 @@ class HelperTest(unittest.TestCase):
         self.req(1); self.tick(0.2); self.assertTrue(self.fl.visible)
         self.req(0); self.tick(0.03); self.assertFalse(self.fl.visible); self.assertEqual(self.par("VR Ready"), 0)
         self.req(1); self.tick(0.2); self.assertEqual(self.par("VR Ready"), 1)
+    def test_seek(self):
+        self.fl.params[1]["VR Seek"] = 0.0
+        self.setUp_again()
+        for tick in (0, 96, 54321):
+            self.fl.params[1]["VR Seek"] = (tick + 1) / 1000000; self.tick()
+            self.assertEqual(self.fl.log[-1], (tick * 5, 2)); self.assertEqual(self.fl.params[1]["VR Seek"], 0)
+        self.tick(1); self.assertEqual(len(self.fl.log), 3)
+    def setUp_again(self): self.h.links = {}; self.h.scan_at = 0
     def test_titles_that_name_no_channel_are_fine(self):
         for title in ("Piano roll", "Piano roll - ", "Piano roll - Note velocity", "VocalRoll (Master)"):
             self.fl.stuck_title = title; self.req(1); self.tick(0.3)

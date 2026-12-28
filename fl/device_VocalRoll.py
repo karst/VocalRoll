@@ -10,8 +10,10 @@ parameters (see DistrhoPluginInfo.h).
 import time
 
 import channels
+import general
 import patterns
 import plugins
+import transport
 import ui
 
 PLUGIN = "VocalRoll"
@@ -25,7 +27,8 @@ OPEN_LIMIT = 1.0   # how long to wait for a piano roll we asked FL to show
 
 class Link:
     """The three parameters of one VocalRoll channel."""
-    NAMES = {"VR Request": 3, "VR Ready": 3, "VR Pattern": 999}
+    NAMES = {"VR Request": 3, "VR Ready": 3, "VR Pattern": 999, "VR Seek": 1000000}
+    OPTIONAL = {"VR Seek"}  # missing in plugins before 0.7.1
 
     def __init__(self, ch):
         self.ch = ch
@@ -36,7 +39,7 @@ class Link:
                 self.idx[name] = i
                 if len(self.idx) == len(self.NAMES):
                     break
-        self.ok = len(self.idx) == len(self.NAMES)
+        self.ok = set(self.NAMES) - set(self.idx) <= self.OPTIONAL
 
     def get(self, name):
         v = plugins.getParamValue(self.idx[name], self.ch, -1, True)
@@ -99,6 +102,14 @@ class Helper:
         link.set("VR Request", 0)
         link.set("VR Ready", 0)
 
+    def seek(self, link):
+        """The user clicked in VocalRoll's bar numbers: play from there."""
+        value = link.get("VR Seek") if "VR Seek" in link.idx else 0
+        if value:
+            tick = (value - 1) * general.getRecPPQ() / 96.0  # the plugin counts 96 per beat
+            transport.setSongPos(int(round(tick)), 2)  # 2: SONGLENGTH_ABSTICKS
+            link.set("VR Seek", 0)
+
     def on_right_channel(self, link):
         """False only if FL's title names some other channel.
 
@@ -121,6 +132,9 @@ class Helper:
             self.rescan()
             if self.link and self.link.ch not in self.links:
                 self.mode, self.link = IDLE, None  # channel deleted mid-way
+
+        for link in self.links.values():
+            self.seek(link)
 
         if self.mode == SENDING:
             link = self.link

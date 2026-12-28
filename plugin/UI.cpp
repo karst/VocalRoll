@@ -20,7 +20,7 @@ static const struct { const char* name; int ticks; } kSnaps[] = {
 static const int kSnapCount = 9;
 
 class VocalRollUI : public UI {
-    static constexpr float kTop = 78, kRuler = 22, kKeys = 64, kFoot = 26;
+    static constexpr float kTop = 78, kBar = 14, kRuler = 22, kKeys = 64, kFoot = 26;
     struct Button { float x, w; };
     Button bSend{12, 90}, bAuto{108, 80}, bFl{194, 124}, bSnap{640, 112}, bGhosts{758, 92};
     Button bVoice{12, 196}, bOpen{214, 104}, bUst{324, 96}, bVsqx{426, 104}, bVibrato{536, 104}, bGet{646, 104}; // second row
@@ -35,11 +35,16 @@ class VocalRollUI : public UI {
     float playPos = -1;
 
     enum Tool { Draw, Paint, Erase, Slice, Select, Play } tool = Draw;
-    enum Drag { None, Move, Resize, Erasing, Painting, Slicing, Marquee, Pan, Scrub } drag = None;
+    enum Drag { None, Move, Resize, Erasing, Painting, Slicing, Marquee, Pan, Scrub, ScrollH, ScrollV, Seek } drag = None;
     int dragIdx = -1;          // the note under the mouse, as an index into `orig`
     vr::Notes orig;            // the notes when the drag started
     double downX = 0, downY = 0, mouseX = -1, mouseY = -1;
     bool moved = false;
+    uint lastMod = 0;
+    double grabbed = 0;        // where a scrollbar's handle was taken
+    int barTicks = 0;          // length shown by the scrollbar while dragging it
+    int seekMark = -1;         // where playback will start, set by clicking the bar numbers
+    double seekAt = 0;         // when FL was asked, until it answers
     int previewKey = -1;
     int scrubTick = -1;        // where the scrub line is, or -1
     vr::Notes scrubbed;        // notes sounding because of scrubbing
@@ -143,7 +148,10 @@ protected:
             editedAt = now();
             sender.log("back from connecting");
             say("Back from FL's piano roll. No notes in the pattern? Press \"Connect to FL\" and run the script again.");
+        } else if (i == kSeek && iv == 0) {
+            seekAt = 0;
         } else if (i == kPlayPos && v != playPos) {
+            if (v >= 0 && drag != Seek) seekMark = -1; // the moving line takes over
             playPos = v;
             repaint();
         }
@@ -282,6 +290,11 @@ protected:
             if (line != voiceShown) { voiceShown = line; sender.log("voice: " + voice.name + " - " + line); repaint(); }
         }
         if (picking != vr::PickNothing) return pick();
+        autoScroll();
+        if (seekAt > 0 && t - seekAt > 2) {
+            seekAt = 0;
+            say("FL's helper script didn't move the playback position. Restart FL once after an update.", true);
+        }
         if (ghostsSeen != vr::Sender::ghostVersion()) {
             ghostsSeen = vr::Sender::ghostVersion();
             ghostNotes = sender.ghosts(pattern);
@@ -487,13 +500,15 @@ protected:
     }
 
     // ---- geometry
-    float gridTop() const { return kTop + kRuler; }
+    float gridTop() const { return kTop + kBar + kRuler; }
+    float gridRight() const { return getWidth() - kBar; }
+    float gridBottom() const { return getHeight() - kFoot; }
     float xOf(int tick) const { return kKeys + tick * pxTick - scrollX; }
     float yOf(int key) const { return gridTop() + (127 - key) * rowH - scrollY; }
     int tickAt(double x) const { return int(std::floor((x - kKeys + scrollX) / pxTick)); }
     int keyAt(double y) const { return std::max(0, std::min(127, 127 - int(std::floor((y - gridTop() + scrollY) / rowH)))); }
     int snapTicks(uint mod) const { return (mod & kModifierAlt) ? 1 : kSnaps[snap].ticks; }
-    bool inGrid(double x, double y) const { return x >= kKeys && y >= gridTop() && y < getHeight() - kFoot; }
+    bool inGrid(double x, double y) const { return x >= kKeys && x < gridRight() && y >= gridTop() && y < getHeight() - kFoot; }
     int hit(double x, double y) {
         const int t = tickAt(x), k = keyAt(y);
         const vr::Notes& ns = cur();
@@ -522,6 +537,66 @@ protected:
         const float h = getHeight() - gridTop() - kFoot;
         scrollX = std::max(0.f, scrollX);
         scrollY = std::max(0.f, std::min(128 * rowH - h, scrollY));
+    }
+    // Keeps a running drag attached to the notes it started on.
+    void scrollBy(float dx, float dy) {
+        const float x = scrollX, y = scrollY;
+        scrollX += dx; scrollY += dy;
+        clampScroll();
+        if (drag != None && drag != Pan) { downX -= scrollX - x; downY -= scrollY - y; }
+        repaint();
+    }
+    struct Handle { float from, size; };
+    int totalTicks() {
+        if (drag == ScrollH) return barTicks;
+        int end = 8 * 384;
+        for (const vr::Note& n : cur()) end = std::max(end, n.start + n.len);
+        for (const vr::Note& n : ghostNotes) end = std::max(end, n.start + n.len);
+        return std::max(end + 4 * 384, tickAt(gridRight()));
+    }
+    Handle handleH() {
+        const float room = gridRight() - kKeys, all = totalTicks() * pxTick, size = std::max(28.f, room * std::min(1.f, room / all));
+        const Handle h = {kKeys + (all > room ? (room - size) * std::min(1.f, scrollX / (all - room)) : 0), size};
+        return h;
+    }
+    Handle handleV() {
+        const float room = gridBottom() - gridTop(), all = 128 * rowH, size = std::max(28.f, room * room / all);
+        const Handle h = {gridTop() + (all > room ? (room - size) * scrollY / (all - room) : 0), size};
+        return h;
+    }
+    void dragHandle(double x, double y) {
+        if (drag == ScrollH) {
+            const float room = gridRight() - kKeys, all = barTicks * pxTick, size = handleH().size;
+            if (room > size) scrollX = float((x - grabbed - kKeys) / (room - size)) * std::max(0.f, all - room);
+        } else {
+            const float room = gridBottom() - gridTop(), size = handleV().size;
+            if (room > size) scrollY = float((y - grabbed - gridTop()) / (room - size)) * (128 * rowH - room);
+        }
+        clampScroll();
+        repaint();
+    }
+    void seekTo(double x, uint mod) {
+        const int tick = std::min(999999, vr::snapTo(std::max(0, tickAt(std::max(x, double(kKeys)))), snapTicks(mod)));
+        if (tick == seekMark && seekAt > 0) return;
+        seekMark = tick;
+        seekAt = now();
+        setParam(kSeek, tick + 1);
+        repaint();
+    }
+    // Dragging past the edge keeps scrolling.
+    void autoScroll() {
+        if (drag != Move && drag != Resize && drag != Marquee && drag != Painting && drag != Scrub) return;
+        if (!moved && drag != Scrub) return;
+        const auto speed = [](double before, double after) { return float(before > 0 ? -std::min(30., 4 + before / 3) : after > 0 ? std::min(30., 4 + after / 3) : 0); };
+        const float dx = speed(kKeys + 6 - mouseX, mouseX - gridRight() + 6);
+        const float dy = drag == Resize || drag == Scrub ? 0 : speed(gridTop() + 4 - mouseY, mouseY - gridBottom() + 4);
+        const float x = scrollX, y = scrollY;
+        if (dx != 0 || dy != 0) scrollBy(dx, dy);
+        if (scrollX == x && scrollY == y) return;
+        MotionEvent e;
+        e.mod = lastMod;
+        e.pos = Point<double>(mouseX, mouseY);
+        onMotion(e);
     }
     void zoom(float factor, double aroundX) {
         const float t = float(aroundX - kKeys + scrollX) / pxTick;
@@ -631,7 +706,7 @@ protected:
             const Drag was = drag;
             drag = None;
             if (was == None) return false;
-            if (was != Marquee && was != Pan && was != Scrub) edited();
+            if (was != Marquee && was != Pan && was != Scrub && was != ScrollH && was != ScrollV && was != Seek) edited();
             updateCursor(x, y, e.mod);
             repaint();
             return true;
@@ -660,6 +735,23 @@ protected:
         }
         if (y < kTop) { if ((y >= 8 && y <= 36) || (y >= 42 && y <= 70)) toolbar(e); return true; }
         downX = mouseX = x; downY = mouseY = y;
+        lastMod = e.mod;
+        if (e.button == kMouseButtonLeft && x >= kKeys && x < gridRight() && y < gridTop()) {
+            if (y >= kTop + kBar) { startDrag(Seek, -1); seekAt = 0; seekTo(x, e.mod); return true; }
+            const Handle h = handleH();
+            barTicks = totalTicks();
+            startDrag(ScrollH, -1);
+            grabbed = x >= h.from && x < h.from + h.size ? x - h.from : h.size / 2;
+            dragHandle(x, y);
+            return true;
+        }
+        if (e.button == kMouseButtonLeft && x >= gridRight() && y >= gridTop() && y < gridBottom()) {
+            const Handle h = handleV();
+            startDrag(ScrollV, -1);
+            grabbed = y >= h.from && y < h.from + h.size ? y - h.from : h.size / 2;
+            dragHandle(x, y);
+            return true;
+        }
         const bool ctrl = e.mod & kModifierControl, shift = e.mod & kModifierShift;
         if (e.button == kMouseButtonMiddle || (e.button == kMouseButtonRight && shift)) {
             startDrag(Pan, -1);
@@ -746,6 +838,7 @@ protected:
     bool onMotion(const MotionEvent& e) override {
         const double x = e.pos.getX(), y = e.pos.getY(), px = mouseX, py = mouseY;
         mouseX = x; mouseY = y;
+        lastMod = e.mod;
         updateCursor(x, y, e.mod);
         if (std::abs(x - downX) > 3 || std::abs(y - downY) > 3) moved = true;
         switch (drag) {
@@ -766,6 +859,8 @@ protected:
             break;
         }
         case Scrub: scrubAt(x); break;
+        case ScrollH: case ScrollV: dragHandle(x, y); break;
+        case Seek: seekTo(x, e.mod); break;
         case Marquee: {
             const int t0 = tickAt(std::min(x, downX)), t1 = tickAt(std::max(x, downX));
             const int k0 = keyAt(std::max(y, downY)), k1 = keyAt(std::min(y, downY));
@@ -807,10 +902,9 @@ protected:
     bool onScroll(const ScrollEvent& e) override {
         const float d = float(e.delta.getY());
         if (e.mod & kModifierControl) { zoom(std::pow(1.2f, d), e.pos.getX()); return true; }
-        if (e.mod & kModifierShift) scrollX -= d * 80;
-        else { scrollY -= d * rowH * 3; scrollX += float(e.delta.getX()) * 80; }
-        clampScroll();
-        repaint();
+        const bool overBars = e.pos.getY() >= kTop && e.pos.getY() < gridTop(); // the scrollbar and bar numbers
+        if ((e.mod & kModifierShift) || overBars) scrollBy(-d * 80, 0);
+        else scrollBy(float(e.delta.getX()) * 80, -d * rowH * 3);
         return true;
     }
     void onResize(const ResizeEvent& e) override { UI::onResize(e); clampScroll(); }
@@ -1035,16 +1129,24 @@ protected:
             const bool caret = fresh || std::fmod(now(), 1.) < 0.6;
             words(x + 7, y + rowH / 2 + 4, fresh ? typed : typed + (caret ? "|" : ""), fresh ? Color(130, 140, 146) : Color(20, 26, 30), 14);
         }
+        if (playPos < 0 && seekMark >= 0) rect(xOf(seekMark), gt, 1, gb - gt, Color(232, 126, 58, 0.7f));
         if (playPos >= 0) rect(xOf(int(playPos)), gt, 2, gb - gt, Color(232, 126, 58));
         restore();
 
         save();
-        scissor(kKeys, kTop, W - kKeys, kRuler);
-        rect(kKeys, kTop, W - kKeys, kRuler, Color(30, 37, 41));
+        scissor(kKeys, kTop, W - kKeys, kBar + kRuler);
+        rect(kKeys, kTop, W - kKeys, kBar + kRuler, Color(30, 37, 41));
         const int every = 384 * pxTick >= 40 ? 1 : 4;
         for (int bar = std::max(0, tickAt(kKeys) / 384 / every * every); xOf(bar * 384) < W; bar += every) {
             std::snprintf(b, sizeof b, "%d", bar + 1);
-            label(xOf(bar * 384) + 5, kTop + kRuler / 2, b, dim, 12);
+            label(xOf(bar * 384) + 5, kTop + kBar + kRuler / 2, b, dim, 12);
+        }
+        if (playPos >= 0 || seekMark >= 0) { // FL's little triangle
+            const float x = xOf(playPos >= 0 ? int(playPos) : seekMark);
+            beginPath();
+            moveTo(x - 6, gt - 9); lineTo(x + 6, gt - 9); lineTo(x, gt - 1); closePath();
+            fillColor(Color(232, 126, 58));
+            fill();
         }
         restore();
 
@@ -1065,6 +1167,11 @@ protected:
         }
         restore();
 
+        const Handle hh = handleH(), hv = handleV();
+        const Color handle(92, 106, 114), handleHot(134, 150, 158);
+        rect(hh.from + 1, kTop + 3, hh.size - 2, kBar - 6, drag == ScrollH || (mouseY >= kTop && mouseY < kTop + kBar) ? handleHot : handle, 4);
+        rect(W - kBar, gt, kBar, gb - gt, Color(30, 37, 41));
+        rect(W - kBar + 3, hv.from + 1, kBar - 6, hv.size - 2, drag == ScrollV || (mouseX >= W - kBar && mouseY >= gt && mouseY < gb) ? handleHot : handle, 4);
         rect(0, 0, W, kTop, Color(48, 57, 63));
         button(bSend, "Send to FL", false, true);
         button(bAuto, autoSend ? "Auto: on" : "Auto: off", autoSend);

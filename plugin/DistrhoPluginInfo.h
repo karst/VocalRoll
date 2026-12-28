@@ -32,6 +32,7 @@ enum Params {
     kReady,       // helper -> plugin: 0 none, 1 piano roll focused, 2 refused
     kPattern,     // helper -> plugin: current FL pattern, 1..999
     kPlayPos,     // output: song position in ticks (for the playhead)
+    kSeek,        // plugin -> helper: 0 none, else tick + 1 to move FL's playback to
     kParamCount
 };
 #endif
