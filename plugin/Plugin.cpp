@@ -80,6 +80,11 @@ protected:
             if (v.key == key) v.target = 0;
     }
 
+    void activate() override {
+        core.voice.clear();
+        laterFrom = laterTo;
+        for (Voice& v : voices) v = Voice();
+    }
     void sampleRateChanged(double r) override { setLatency(uint32_t(vr::kLatency * r)); }
 
     void tone(int key, bool on, int offset) {

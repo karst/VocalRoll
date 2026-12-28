@@ -74,6 +74,7 @@ public:
             if (at < p.sung->lead + p.sung->length - soon) p.fadeAt = at;   // cut short; otherwise it ends by itself
         }
     }
+    void clear() { for (Playing& p : playing) p = Playing(); } // while no audio runs
     void allOff() { for (Playing& p : playing) if (p.sung && p.fadeAt < 0) { p.fadeAt = std::max(0l, p.pos); p.held = false; } }
     void mix(float* out, int frames) {
         const int fade = std::max(1, int(0.03 * rate));
