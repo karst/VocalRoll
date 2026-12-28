@@ -13,14 +13,21 @@ BrandingText "VocalRoll ${VERSION}"
 
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VocalRoll"
 !define LOOPMIDI "$PROGRAMFILES32\Tobias Erichsen\loopMIDI\loopMIDI.exe"
+; Windows' own MIDI service, which makes VocalRoll's port (plugin/Port.hpp).
+!define MIDISERVICE "CLSID\{2BA15E4E-5417-4A66-85B8-2B2260EFBC84}"
 Var Settings
+Var NeedsLoopMidi
+Var FinishText
 
-!define MUI_FINISHPAGE_TITLE "Installed. Two small things left"
-!define MUI_FINISHPAGE_TEXT "1. In loopMIDI, if the list is empty, press the + button once. (No loopMIDI yet? The box below opens its download page.)$\r$\n$\r$\n2. Start FL Studio, add VocalRoll to a channel and press F7.$\r$\n$\r$\nIf VocalRoll isn't in the list: Options > Manage plugins > Find installed plugins."
+!insertmacro MUI_PAGE_INSTFILES
+
+!define MUI_FINISHPAGE_TITLE "VocalRoll is installed"
+!define MUI_FINISHPAGE_TEXT "$FinishText"
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Open loopMIDI (or its download page)"
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenLoopMidi
-!insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_PRE FinishPre
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishShow
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -50,6 +57,24 @@ FunctionEnd
 Function un.onInit
   SetRegView 64
   !insertmacro WaitForFl
+FunctionEnd
+
+Function FinishPre
+  ReadRegStr $0 HKCR "${MIDISERVICE}\InprocServer32" ""
+  ${If} $0 == ""
+    StrCpy $NeedsLoopMidi 1
+    StrCpy $FinishText "This Windows version can't make the MIDI port VocalRoll needs, so it uses the free program loopMIDI.$\r$\n$\r$\n1. In loopMIDI, if the list is empty, press the + button once. (No loopMIDI yet? The box below opens its download page.)$\r$\n$\r$\n2. Start FL Studio, add VocalRoll to a channel and press F7."
+  ${Else}
+    StrCpy $NeedsLoopMidi 0
+    StrCpy $FinishText "Start FL Studio, add VocalRoll to a channel and press F7.$\r$\n$\r$\nIf VocalRoll isn't in the list: Options > Manage plugins > Find installed plugins.$\r$\n$\r$\nVocalRoll no longer needs loopMIDI. If you only installed it for VocalRoll, you can remove it."
+  ${EndIf}
+FunctionEnd
+
+Function FinishShow
+  ${If} $NeedsLoopMidi == 0
+    SendMessage $mui.FinishPage.Run ${BM_SETCHECK} ${BST_UNCHECKED} 0
+    ShowWindow $mui.FinishPage.Run ${SW_HIDE}
+  ${EndIf}
 FunctionEnd
 
 Function OpenLoopMidi

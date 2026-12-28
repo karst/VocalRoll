@@ -4,12 +4,17 @@
 
 FL runs OnIdle() many times a second. Only channels that hold the VocalRoll
 plugin are touched; every other channel keeps FL's own piano roll. Scripts
-can't open files or sockets, so this talks to the plugin through three plugin
+can't open files or sockets, so this talks to the plugin through plugin
 parameters (see DistrhoPluginInfo.h).
+
+FL only runs a script that is attached to a MIDI port. No MIDI goes through it.
+VocalRoll makes a port called "VocalRoll" with Windows' own MIDI service
+(plugin/Port.hpp). Older Windows versions need loopMIDI for that.
 """
 import time
 
 import channels
+import device
 import general
 import patterns
 import plugins
@@ -17,18 +22,24 @@ import transport
 import ui
 
 PLUGIN = "VocalRoll"
+OWN_PORT = "VocalRoll"
 PIANO_ROLL = 3  # midi.widPianoRoll
 
 IDLE, SENDING, BYPASS = 0, 1, 2
 SETTLE = 0.08      # seconds for the piano roll to appear and take focus
 PRESS_TIME = 0.8   # longest wait for the plugin to say it pressed the shortcut
 OPEN_LIMIT = 1.0   # how long to wait for a piano roll we asked FL to show
+ANSWER_TIME = 0.5  # how long the helper on VocalRoll's own port gets to answer
+ASK_AGAIN = 10.0   # how often to check that it is still there
+
+HERE, ANYONE = 1, 2  # values of VR Helper
 
 
 class Link:
     """The three parameters of one VocalRoll channel."""
-    NAMES = {"VR Request": 3, "VR Ready": 3, "VR Pattern": 999, "VR Seek": 1000000}
-    OPTIONAL = {"VR Seek"}  # missing in plugins before 0.7.1
+    NAMES = {"VR Request": 3, "VR Ready": 3, "VR Pattern": 999, "VR Seek": 1000000,
+             "VR Helper": 3}
+    OPTIONAL = {"VR Seek", "VR Helper"}  # missing in older plugins
 
     def __init__(self, ch):
         self.ch = ch
@@ -61,6 +72,9 @@ class Helper:
         self.seen = False
         self.roll_was_open = False
         self.quiet_until = 0
+        self.own_port = True
+        self.resting = False
+        self.asked = None
 
     def rescan(self):
         found = {}
@@ -71,7 +85,30 @@ class Helper:
                 link = old if old and old.ok else Link(ch)
                 if link.ok:
                     found[ch] = link
+                    if link is not old:
+                        self.asked = None  # a new channel can hold an old answer
         self.links = found
+
+    def rests(self, now):
+        """True if the helper on VocalRoll's own port does the work.
+
+        With loopMIDI also installed, FL runs this script once per port. The
+        one on another port asks through VR Helper whether the own port's is
+        there, and does nothing while that keeps answering.
+        """
+        links = [l for l in self.links.values() if "VR Helper" in l.idx]
+        if self.own_port:
+            for link in links:
+                if link.get("VR Helper") == ANYONE:
+                    link.set("VR Helper", HERE)
+            return False
+        if self.asked is None or (self.resting and now - self.asked > ASK_AGAIN):
+            self.asked = now
+            for link in links:
+                link.set("VR Helper", ANYONE)
+        elif now - self.asked > ANSWER_TIME:
+            self.resting = any(l.get("VR Helper") == HERE for l in links)
+        return self.resting
 
     def show_roll(self, link):
         channels.selectOneChannel(link.ch, True)
@@ -133,6 +170,9 @@ class Helper:
             if self.link and self.link.ch not in self.links:
                 self.mode, self.link = IDLE, None  # channel deleted mid-way
 
+        if self.rests(now) and self.mode == IDLE:
+            return
+
         for link in self.links.values():
             self.seek(link)
 
@@ -185,7 +225,8 @@ helper = Helper()
 
 def OnInit():
     helper.__init__()
-    print("VocalRoll Helper is running")
+    helper.own_port = device.getName() == OWN_PORT
+    print("VocalRoll Helper is running on " + device.getName())
 
 
 def OnIdle():

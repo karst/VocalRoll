@@ -1,5 +1,6 @@
 #include "DistrhoPlugin.hpp"
 #include "Core.hpp"
+#include "Port.hpp"
 #include "Version.h"
 #include "Versions.hpp"
 #include <cmath>
@@ -13,7 +14,7 @@ class VocalRollPlugin : public Plugin {
     static constexpr int kVoices = 8;
     Voice voices[kVoices];
     int nextVoice = 0;
-    float params[kParamCount] = {0, 0, 1, -1, 0};
+    float params[kParamCount] = {0, 0, 1, -1, 0, 0};
     String notes, owned, folder, options;
     // Tone notes wait here for the latency, like the sung ones do.
     struct Later { int64_t at; bool on; int key; };
@@ -24,7 +25,10 @@ class VocalRollPlugin : public Plugin {
 public:
     vr::Core core;
     vr::Sender& sender = core.sender;
-    VocalRollPlugin() : Plugin(kParamCount, 0, 5), options("vibrato=1") { setLatency(uint32_t(vr::kLatency * getSampleRate())); }
+    VocalRollPlugin() : Plugin(kParamCount, 0, 5), options("vibrato=1") {
+        setLatency(uint32_t(vr::kLatency * getSampleRate()));
+        if (!isDummyInstance()) vr::makePort();
+    }
 
 protected:
     const char* getLabel() const override { return "VocalRoll"; }
@@ -35,8 +39,8 @@ protected:
         return d_version(uint8_t(v / 1000000), uint8_t(v / 1000 % 1000), uint8_t(v % 1000)); }
 
     void initParameter(uint32_t i, Parameter& p) override {
-        static const char* const names[] = {"VR Request", "VR Ready", "VR Pattern", "VR Position", "VR Seek"};
-        static const float maxes[] = {3, 3, vr::kMaxPattern, 1e7f, 1e6f};
+        static const char* const names[] = {"VR Request", "VR Ready", "VR Pattern", "VR Position", "VR Seek", "VR Helper"};
+        static const float maxes[] = {3, 3, vr::kMaxPattern, 1e7f, 1e6f, 3};
         p.name = names[i];
         p.symbol = String(names[i]).replace(' ', '_');
         p.hints = i == kPlayPos ? kParameterIsOutput : (kParameterIsAutomatable | kParameterIsInteger);

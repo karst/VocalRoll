@@ -12,7 +12,8 @@ class FL:
         self.params = {1: {"filler": 0.0, "VR Request": 0.0, "VR Ready": 0.0, "VR Pattern": 1/999}}
         self.editor = set(); self.stuck_title = None; self.log = []
     def modules(self):
-        m = {n: types.ModuleType(n) for n in ("channels", "patterns", "plugins", "ui", "general", "transport")}
+        m = {n: types.ModuleType(n) for n in ("channels", "patterns", "plugins", "ui", "general", "transport", "device")}
+        m["device"].getName = lambda: "VocalRoll"
         c, p, u = m["channels"], m["plugins"], m["ui"]
         m["general"].getRecPPQ = lambda: 480
         m["transport"].setSongPos = lambda pos, mode: self.log.append((pos, mode))
@@ -111,6 +112,50 @@ class HelperTest(unittest.TestCase):
     def test_channel_deleted_during_send(self):
         self.req(1); self.tick(0.1); self.fl.kinds[1] = "Sytrus"; self.tick(2)
         self.assertEqual(self.h.mode, 0)
+
+class TwoPortsTest(unittest.TestCase):
+    """The helper on loopMIDI rests while the one on VocalRoll's own port runs."""
+    def setUp(self):
+        self.fl = FL(); self.fl.params[1]["VR Helper"] = 0.0; self.t = 100.0
+        self.own, self.old = self.load("VocalRoll"), self.load("loopMIDI Port")
+    def load(self, port):
+        sys.modules.update(self.fl.modules()); sys.modules["device"].getName = lambda: port
+        ns = {"__name__": "device"}
+        exec((ROOT / "fl/device_VocalRoll.py").read_text(), ns)
+        ns["OnInit"]()
+        return ns["helper"]
+    def tick(self, secs, *helpers):
+        end = self.t + secs
+        while self.t < end:
+            self.t += 0.02
+            for h in helpers: h.idle(self.t)
+    def works(self, *helpers):
+        self.fl.params[1]["VR Request"] = 1/3; shown = []
+        for h in helpers:
+            orig = h.start
+            def start(*a, h=h, orig=orig): shown.append(h); orig(*a)
+            h.start = start
+        self.tick(0.3, *helpers)
+        ready = round(self.fl.params[1]["VR Ready"] * 3)
+        self.fl.params[1]["VR Request"] = 0.0; self.tick(0.3, *helpers)
+        return ready, shown
+    def test_old_port_alone_still_works(self):
+        self.tick(3, self.old); self.assertEqual(self.works(self.old), (1, [self.old]))
+    def test_only_own_port_acts_when_both_exist(self):
+        self.tick(3, self.own, self.old); self.assertEqual(self.works(self.own, self.old), (1, [self.own]))
+    def test_old_port_first_in_line(self):
+        self.tick(3, self.old, self.own); self.assertEqual(self.works(self.old, self.own), (1, [self.own]))
+    def test_old_port_takes_over_when_own_port_goes(self):
+        self.tick(3, self.old, self.own); self.tick(15, self.old)
+        self.assertEqual(self.works(self.old), (1, [self.old]))
+    def test_own_port_appearing_later_takes_over(self):
+        self.tick(8, self.old); self.tick(15, self.old, self.own)
+        self.assertEqual(self.works(self.old, self.own), (1, [self.own]))
+    def test_answer_saved_in_a_project_does_not_stop_the_old_port(self):
+        self.fl.params[1]["VR Helper"] = 1/3; self.tick(3, self.old)
+        self.assertEqual(self.works(self.old), (1, [self.old]))
+    def test_own_port_alone_never_touches_the_parameter(self):
+        self.tick(20, self.own); self.assertEqual(self.fl.params[1]["VR Helper"], 0.0)
 
 class ReadTest(unittest.TestCase):
     def test_read_script_puts_notes_in_the_title(self):

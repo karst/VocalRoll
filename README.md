@@ -6,6 +6,8 @@ playlist. FL Studio itself is not modified.
 
 - `plugin/` – the VST3 plugin (C++, [DPF](https://github.com/DISTRHO/DPF))
 - `fl/` – the FL MIDI script that opens and closes windows for it
+- `plugin/Port.hpp` – makes the MIDI port that script needs, with Windows 11's own
+  MIDI service. Older Windows versions need [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html)
 - `installer/` – NSIS installer
 - `loader/` – the small file FL loads; it starts the newest installed version, so
   updates don't need FL to close

@@ -33,6 +33,7 @@ enum Params {
     kPattern,     // helper -> plugin: current FL pattern, 1..999
     kPlayPos,     // output: song position in ticks (for the playhead)
     kSeek,        // plugin -> helper: 0 none, else tick + 1 to move FL's playback to
+    kHelper,      // helper <-> helper, when FL runs it on two ports: 1 I am here, 2 anyone?
     kParamCount
 };
 #endif
