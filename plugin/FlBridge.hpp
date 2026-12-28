@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 
 namespace vr {
 inline bool isDir(const std::wstring& p) {
@@ -283,20 +284,55 @@ public:
 inline void sleepMs(int ms) { Sleep(DWORD(ms)); }
 
 enum Pick { PickNothing, PickSong, PickFolder, SaveUst, SaveVsqx };
+// The normal File Explorer window, set to choose a folder. Windows remembers the
+// last place per `kVoicebanks`, so it doesn't mix with FL's own file windows.
+inline bool pickFolder(HWND owner, const std::string& startIn, wchar_t* path, size_t size) {
+    static const GUID kVoicebanks = {0x6d0b5c1e, 0x7a53, 0x4f0e, {0x9b, 0x1d, 0x52, 0x8e, 0x33, 0xc4, 0xa7, 0x16}};
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool ok = false;
+    IFileOpenDialog* d = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IFileOpenDialog), reinterpret_cast<void**>(&d)))) {
+        DWORD options = 0;
+        d->SetClientGuid(kVoicebanks);
+        d->GetOptions(&options);
+        d->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+        d->SetTitle(L"Choose a UTAU voicebank folder");
+        d->SetOkButtonLabel(L"Use this voicebank");
+        IShellItem* item = nullptr;
+        if (!startIn.empty()) { // open next to the current voicebank, to switch easily
+            std::wstring w(MultiByteToWideChar(CP_UTF8, 0, startIn.c_str(), -1, nullptr, 0), 0);
+            MultiByteToWideChar(CP_UTF8, 0, startIn.c_str(), -1, &w[0], int(w.size()));
+            w.resize(w.size() - 1);
+            std::replace(w.begin(), w.end(), L'/', L'\\');
+            const size_t cut = w.find_last_of(L'\\');
+            if (cut != std::wstring::npos) w.resize(cut + 1);
+            if (SUCCEEDED(SHCreateItemFromParsingName(w.c_str(), nullptr, __uuidof(IShellItem), reinterpret_cast<void**>(&item)))) {
+                d->SetFolder(item);
+                item->Release();
+                item = nullptr;
+            }
+        }
+        if (d->Show(owner) == S_OK && SUCCEEDED(d->GetResult(&item))) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
+                if (wcslen(p) < size) { wcscpy(path, p); ok = true; }
+                CoTaskMemFree(p);
+            }
+            item->Release();
+        }
+        d->Release();
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+    return ok;
+}
+
 // Windows' own file windows. Returns "" if the user cancels.
-inline std::string pickFile(Pick what, uintptr_t window) {
+inline std::string pickFile(Pick what, uintptr_t window, const std::string& startIn) {
     const HWND owner = GetAncestor(reinterpret_cast<HWND>(window), GA_ROOT);
     wchar_t path[2048] = L"";
     bool ok = false;
     if (what == PickFolder) {
-        BROWSEINFOW b = {};
-        b.hwndOwner = owner;
-        b.lpszTitle = L"Choose the folder of a UTAU voicebank (the one with oto.ini or character.txt in it)";
-        b.ulFlags = BIF_RETURNONLYFSDIRS | BIF_USENEWUI | BIF_NONEWFOLDERBUTTON;
-        if (PIDLIST_ABSOLUTE const id = SHBrowseForFolderW(&b)) {
-            ok = SHGetPathFromIDListW(id, path);
-            CoTaskMemFree(id);
-        }
+        ok = pickFolder(owner, startIn, path, 2048);
     } else {
         OPENFILENAMEW o = {};
         o.lStructSize = sizeof o;
@@ -352,7 +388,7 @@ public:
 };
 inline void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 enum Pick { PickNothing, PickSong, PickFolder, SaveUst, SaveVsqx };
-inline std::string pickFile(Pick what, unsigned long) { // the tests answer through the environment
+inline std::string pickFile(Pick what, unsigned long, const std::string&) { // the tests answer through the environment
     static const char* const names[] = {"", "VR_SONG", "VR_FOLDER", "VR_UST", "VR_VSQX"};
     const char* const v = std::getenv(names[what]);
     return v ? v : "";

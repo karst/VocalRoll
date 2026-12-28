@@ -278,7 +278,7 @@ protected:
         const vr::Pick what = picking;
         picking = vr::PickNothing;
         dialogOpen = true;
-        const std::string path = vr::pickFile(what, getWindow().getNativeWindowHandle());
+        const std::string path = vr::pickFile(what, getWindow().getNativeWindowHandle(), voice.folder);
         dialogOpen = false;
         if (path.empty()) return;
         const double bpm = 120;

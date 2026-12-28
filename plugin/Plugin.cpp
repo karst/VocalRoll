@@ -29,7 +29,7 @@ protected:
     const char* getDescription() const override { return "Rough test: piano roll that writes FL notes"; }
     const char* getMaker() const override { return "VocalRoll"; }
     const char* getLicense() const override { return "MIT"; }
-    uint32_t getVersion() const override { return d_version(0, 6, 0); }
+    uint32_t getVersion() const override { return d_version(0, 6, 1); }
 
     void initParameter(uint32_t i, Parameter& p) override {
         static const char* const names[] = {"VR Request", "VR Ready", "VR Pattern", "VR Position"};

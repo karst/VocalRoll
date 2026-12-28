@@ -9,7 +9,7 @@ OutFile "${OUT}"
 RequestExecutionLevel admin
 InstallDir "$PROGRAMFILES64\VocalRoll"
 ShowInstDetails nevershow
-BrandingText "VocalRoll 0.6"
+BrandingText "VocalRoll 0.6.1"
 
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VocalRoll"
 !define LOOPMIDI "$PROGRAMFILES32\Tobias Erichsen\loopMIDI\loopMIDI.exe"
@@ -82,7 +82,7 @@ Section
   File "/oname=LICENSE-DPF.txt" "../third-party/DPF.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKLM "${UNKEY}" "DisplayName" "VocalRoll (rough test)"
-  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "0.6"
+  WriteRegStr HKLM "${UNKEY}" "DisplayVersion" "0.6.1"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKLM "${UNKEY}" "FLSettings" "$Settings"
   WriteRegDWORD HKLM "${UNKEY}" "NoModify" 1
