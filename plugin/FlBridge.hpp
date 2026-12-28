@@ -1,6 +1,7 @@
 // Windows-only parts: where FL keeps its scripts, and the shortcut that makes
 // FL run the last piano roll script again.
 #pragma once
+#include "Typing.hpp"
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -318,6 +319,7 @@ inline std::string pressRunLastScript(bool& ok) {
     Sleep(40);
     const WORD keys[] = {VK_CONTROL, VK_MENU, 'Y'};
     int sent = 0;
+    pressingShortcut() = true;
     for (int i = 0; i < 6; ++i) {
         const WORD k = keys[i < 3 ? i : 5 - i];
         INPUT in = {};
@@ -328,6 +330,8 @@ inline std::string pressRunLastScript(bool& ok) {
         sent += int(SendInput(1, &in, sizeof in));
         Sleep(20);
     }
+    Sleep(60); // FL may still have to pick the keys up
+    pressingShortcut() = false;
     ok = sent == 6;
     return note + (ok ? ", shortcut pressed" : ", Windows blocked the shortcut");
 }

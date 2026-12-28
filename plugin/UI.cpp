@@ -19,7 +19,7 @@ static const struct { const char* name; int ticks; } kSnaps[] = {
     {"Step", 24}, {"1/2 beat", 48}, {"Beat", 96}, {"Bar", 384}};
 static const int kSnapCount = 9;
 
-class VocalRollUI : public UI {
+class VocalRollUI : public UI, private vr::TypingListener {
     static constexpr float kTop = 78, kBar = 14, kRuler = 22, kKeys = 64, kFoot = 26;
     struct Button { float x, w; };
     Button bSend{12, 90}, bAuto{108, 80}, bFl{194, 124}, bSnap{640, 112}, bGhosts{758, 92};
@@ -71,6 +71,7 @@ class VocalRollUI : public UI {
     vr::Song song;             // opened, waiting for the user to choose a track
     int editing = -1;          // the note whose lyric is being typed
     std::string typed;
+    vr::Typing typing;         // takes the keys from FL meanwhile
     uint lastChar = 0;
     double lastCharAt = 0, clickAt = 0;
     int clickNote = -1;
@@ -274,6 +275,7 @@ protected:
         say("In FL's piano roll: Tools > Scripting > VocalRoll > VocalRoll Apply. Then close the piano roll.");
     }
     void uiIdle() override {
+        typing.idle();
         if (dialogOpen) return; // the file window keeps FL running, and this too
         const double t = now();
         if (t - voiceAt > 0.2) {
@@ -474,6 +476,7 @@ protected:
         editing = i;
         typed = cur()[i].lyric;
         fresh = true;
+        if (!typing.start(this, getWindow().getNativeWindowHandle())) sender.log("lyric: Windows refused the keyboard hook");
         const vr::Note& n = cur()[i]; // into view
         if (xOf(n.start) < kKeys || xOf(n.start) > getWidth() - 60) scrollX = std::max(0.f, n.start * pxTick - 120);
         clampScroll();
@@ -485,6 +488,8 @@ protected:
         if (editing < 0) return;
         int i = editing;
         editing = -1;
+        typing.stop();
+        sender.log("lyric: " + std::to_string(typing.taken) + " keys taken");
         if (keep && !fresh) {
             const std::vector<std::string> parts = vr::splitLyrics(typed);
             for (size_t k = 0; k < parts.size() && i < int(cur().size()); ++k) { if (k) ++i; if (i < int(cur().size())) cur()[i].lyric = parts[k]; }
@@ -496,6 +501,21 @@ protected:
         if (step && i + step >= 0 && i + step < int(cur().size())) editLyric(i + step);
         repaint();
     }
+    // Keys taken before FL saw them.
+    void typedKey(vr::TypedKey key, bool shift) override {
+        KeyboardEvent e;
+        e.press = true;
+        e.mod = shift ? kModifierShift : 0;
+        e.key = key == vr::TypedEnter ? uint(kKeyEnter) : key == vr::TypedTab ? uint(kKeyTab) : key == vr::TypedEscape ? uint(kKeyEscape) : uint(kKeyBackspace);
+        onKeyboard(e);
+    }
+    void typedText(unsigned character, const char* utf8) override {
+        CharacterInputEvent e;
+        e.character = character;
+        std::snprintf(e.string, sizeof e.string, "%s", utf8);
+        onCharacterInput(e);
+    }
+    void clickedElsewhere() override { finishLyric(true); }
     bool onCharacterInput(const CharacterInputEvent& e) override {
         if (editing < 0 || e.character < 32 || e.character == 127 || (e.mod & kModifierControl)) return editing >= 0;
         const double t = now();
