@@ -18,4 +18,7 @@ voices only work in Yamaha's software.
 Needs `g++-mingw-w64-x86-64`, `nsis`, and DPF with its submodule cloned to `DPF/`
 (tested with commit `b2db699be0a10fb06690313ac5e097bfb4fe5d66`). Then: `./build.sh`
 
-DPF is under the ISC license, see `DPF-LICENSE.txt`.
+## License
+
+VocalRoll is under the MIT license, see `LICENSE`. DPF, which it is built with, is
+under the ISC license, see `DPF-LICENSE.txt`.
