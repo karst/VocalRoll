@@ -3,22 +3,10 @@
 #pragma once
 #include "Model.hpp"
 #include "Text.hpp"
+#include "Zip.hpp"
 #include <cmath>
 #include <map>
 #include <memory>
-#define STBI_ONLY_PNG
-#define STBI_NO_STDIO
-#define STB_IMAGE_STATIC
-#define STB_IMAGE_IMPLEMENTATION
-#if defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-function"
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
-#endif
-#include "dgl/src/nanovg/stb_image.h" // only for unpacking .vpr files, which are zips
-#if defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif
 
 namespace vr {
 
@@ -196,42 +184,11 @@ struct Json {
     }
 };
 
-inline bool unzip(const Bytes& z, const std::string& wanted, std::string& out) {
-    const auto u16 = [&](size_t i) { return i + 2 <= z.size() ? unsigned(z[i] | z[i + 1] << 8) : 0u; };
-    const auto u32 = [&](size_t i) { return u16(i) | u16(i + 2) << 16; };
-    if (z.size() < 22) return false;
-    size_t e = z.size() - 22;
-    while (e && u32(e) != 0x06054b50) --e;
-    if (u32(e) != 0x06054b50) return false;
-    size_t p = u32(e + 16);
-    for (unsigned i = 0, n = u16(e + 10); i < n && u32(p) == 0x02014b50; ++i) {
-        const unsigned method = u16(p + 10), packed = u32(p + 20), nameLen = u16(p + 28), head = u32(p + 42);
-        if (p + 46 + nameLen > z.size()) return false;
-        std::string name(z.begin() + p + 46, z.begin() + p + 46 + nameLen);
-        std::replace(name.begin(), name.end(), '\\', '/');
-        if (name == wanted) {
-            const size_t data = size_t(head) + 30 + u16(head + 26) + u16(head + 28);
-            if (data > z.size() || packed > z.size() - data) return false;
-            const char* const src = reinterpret_cast<const char*>(z.data() + data);
-            if (method == 0) { out.assign(src, packed); return true; }
-            if (method != 8) return false;
-            int size = 0;
-            char* const r = stbi_zlib_decode_malloc_guesssize_headerflag(src, int(packed), 1 << 20, &size, 0);
-            if (!r) return false;
-            out.assign(r, size);
-            std::free(r);
-            return true;
-        }
-        p += 46 + nameLen + u16(p + 30) + u16(p + 32);
-    }
-    return false;
-}
-
 inline Song readVpr(const Bytes& file) {
     Song song;
     std::string text;
     Json j;
-    if (!unzip(file, "Project/sequence.json", text)) { song.error = "This doesn't look like a Vocaloid 5 or 6 file."; return song; }
+    if (!Zip(file).read("Project/sequence.json", text)) { song.error = "This doesn't look like a Vocaloid 5 or 6 file."; return song; }
     const char* p = text.data();
     if (!Json::parse(p, p + text.size(), j)) { song.error = "This Vocaloid file couldn't be read."; return song; }
     const Json& tempo = j["masterTrack"]["tempo"];

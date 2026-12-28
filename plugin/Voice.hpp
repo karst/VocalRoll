@@ -112,6 +112,7 @@ private:
     Playing playing[24];
     int lastPattern = 0, lastStart = -1;
 
+    std::string bankFrom;            // what the user chose: a folder or a ZIP
     std::shared_ptr<Voicebank> bank; // singer only
     std::map<std::string, std::shared_ptr<const Sung>> cache;
     Worker worker; // last: starts when everything above exists
@@ -141,17 +142,17 @@ private:
         std::string folder;
         bool vibrato;
         { std::lock_guard<std::mutex> l(mutex); ps = wantNotes; folder = wantFolder; vibrato = info.vibrato; }
-        if (!bank || bank->folder != folder) {
+        if (bankFrom != folder) {
+            bankFrom = folder;
             cache.clear();
             bank.reset();
             if (!folder.empty()) bank = Voicebank::load(folder);
             if (bank) {
-                bank->folder = folder;
                 std::lock_guard<std::mutex> l(mutex);
                 info.loading = false;
                 info.name = bank->name;
                 info.sounds = int(bank->sounds.size());
-                info.error = bank->sounds.empty() ? "No oto.ini found in that folder, so there is no voice in it." : "";
+                info.error = bank->sounds.empty() ? "No UTAU voice found there (no oto.ini)." : "";
             }
         }
         const std::shared_ptr<Set> set(new Set);

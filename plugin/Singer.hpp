@@ -50,11 +50,13 @@ inline Sung sing(const Sample& s, const SingNote& n, double outRate, double maxL
     const double from = a + (std::max(0., o.pre / 1000) - lead); // a shortened lead skips the start
     // recording time for a moment t seconds after the beat: straight through
     // once, then back and forth over the vowel
+    const double turn = b - std::min(0.05, vowel * 0.2), back = std::min(fixedEnd + vowel * 0.15, turn - 0.01), loop = turn - back;
+    const bool fits = from + lead + end <= b; // short enough to need no looping
     const auto source = [&](double t) {
         const double p = from + t + lead;
-        if (p <= b) return p;
-        const double x = std::fmod(p - b, 2 * vowel);
-        return x < vowel ? b - x : fixedEnd + (x - vowel);
+        if (fits || p <= turn) return p;
+        const double x = std::fmod(p - turn, 2 * loop);
+        return x < loop ? turn - x : back + (x - loop);
     };
     const auto pitch = [&](double t) { // in semitones
         double k = n.key;

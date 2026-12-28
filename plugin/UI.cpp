@@ -58,6 +58,9 @@ class VocalRollUI : public UI {
     double voiceAt = 0;
     vr::Pick picking = vr::PickNothing;
     bool dialogOpen = false;
+    struct Installed { std::string folder, name; };
+    std::vector<Installed> installed; // voices unpacked from a ZIP earlier
+    bool voiceMenu = false;
     vr::Song song;             // opened, waiting for the user to choose a track
     int editing = -1;          // the note whose lyric is being typed
     std::string typed;
@@ -251,7 +254,7 @@ protected:
                 say("FL wasn't in front, so nothing was sent. Press Send again.", true); break;
             case vr::Sender::None: break;
             }
-        } else if (autoSend && phase == Idle && drag == None && !card && editing < 0 && song.tracks.empty() && !paused && t - editedAt > kAutoDelay) {
+        } else if (autoSend && phase == Idle && drag == None && !card && editing < 0 && !listOpen() && !paused && t - editedAt > kAutoDelay) {
             editedAt = t;
             if (!unsent() || vr::userIsBusy()) return;
             if (armed) send();
@@ -262,7 +265,7 @@ protected:
     // ---- voicebank and files
     std::string voiceShown;
     std::string voiceLine() const {
-        if (voice.loading) return "Loading voicebank...";
+        if (voice.loading) return vr::isZip(voice.folder) ? "Unpacking voicebank..." : "Loading voicebank...";
         if (!voice.error.empty()) return voice.error;
         if (voice.folder.empty()) return "No voicebank: notes play as a plain tone";
         if (voice.waiting) return "Singing " + std::to_string(voice.waiting) + " notes...";
@@ -282,10 +285,8 @@ protected:
         dialogOpen = false;
         if (path.empty()) return;
         const double bpm = 120;
-        if (what == vr::PickFolder) {
-            core.voice.setFolder(path);
-            setState("voice", path.c_str());
-        } else if (what == vr::PickSong) {
+        if (what == vr::PickFolder || what == vr::PickZip) useVoice(path);
+        else if (what == vr::PickSong) {
             song = vr::readSong(path);
             if (!song.error.empty()) { say(song.error, true); song = vr::Song(); }
             else if (song.tracks.size() == 1) useTrack(0);
@@ -296,6 +297,46 @@ protected:
             const bool ok = vr::saveFile(path, what == vr::SaveUst ? vr::writeUst(cur(), tempo) : vr::writeVsqx(cur(), tempo, name));
             say(ok ? "Saved pattern " + std::to_string(pattern) + " as " + path.substr(a) : "Couldn't save that file.", !ok);
         }
+        repaint();
+    }
+    void useVoice(const std::string& path) {
+        core.voice.setFolder(path);
+        setState("voice", path.c_str());
+        voiceAt = 0;
+    }
+    void openVoiceMenu() {
+        installed.clear();
+        const std::string root = vr::library();
+        for (const std::string& f : vr::foldersIn(root)) {
+            const std::string folder = root + "/" + f, name = vr::Voicebank::nameOf(vr::Voicebank::mainFolder(folder));
+            const Installed v = {folder, name.empty() ? f : name};
+            installed.push_back(v);
+            if (installed.size() == 10) break;
+        }
+        voiceMenu = true;
+    }
+    // A list in the middle of the window: voices, or the tracks of an opened song.
+    struct Row { std::string text, side; };
+    std::vector<Row> rows() const {
+        std::vector<Row> out;
+        if (voiceMenu) {
+            for (const Installed& v : installed) out.push_back({v.name, ""});
+            out.push_back({"Add a voicebank from a ZIP file...", ""});
+            out.push_back({"Use a voicebank folder...", ""});
+        } else for (size_t i = 0; i < song.tracks.size() && i < 12; ++i) {
+            const vr::Track& t = song.tracks[i];
+            out.push_back({t.name.empty() ? "Track " + std::to_string(i + 1) : t.name, std::to_string(t.notes.size()) + " notes"});
+        }
+        return out;
+    }
+    bool listOpen() const { return voiceMenu || !song.tracks.empty(); }
+    void closeList() { voiceMenu = false; song = vr::Song(); repaint(); }
+    void chooseRow(int i) {
+        if (!voiceMenu) return useTrack(i);
+        voiceMenu = false;
+        const int n = int(installed.size());
+        if (i < n) useVoice(installed[i].folder);
+        else picking = i == n ? vr::PickZip : vr::PickFolder;
         repaint();
     }
     void useTrack(int i) {
@@ -458,7 +499,7 @@ protected:
         const double x = e.pos.getX();
         if (e.pos.getY() >= 42) { // second row
             if (e.button != kMouseButtonLeft) return;
-            if (in(bVoice, x)) picking = vr::PickFolder;
+            if (in(bVoice, x)) openVoiceMenu();
             else if (in(bOpen, x)) picking = vr::PickSong;
             else if (in(bUst, x)) picking = vr::SaveUst;
             else if (in(bVsqx, x)) picking = vr::SaveVsqx;
@@ -503,10 +544,10 @@ protected:
             else if (y >= by && y < by + 32 && x >= cx + 236 && x < cx + 336) { card = false; cardClosed = true; repaint(); }
             return true;
         }
-        if (!song.tracks.empty()) { // choosing a track
-            const int i = int(std::floor((y - trackY(0)) / 26));
-            if (x >= cardX() && x < cardX() + kCardW && i >= 0 && i < shownTracks()) useTrack(i);
-            else { song = vr::Song(); repaint(); }
+        if (listOpen()) {
+            const int i = int(std::floor((y - rowY(0)) / 26));
+            if (x >= cardX() && x < cardX() + kCardW && i >= 0 && i < int(rows().size())) chooseRow(i);
+            else closeList();
             return true;
         }
         if (editing >= 0) finishLyric(true);
@@ -705,7 +746,8 @@ protected:
             }
             return true;
         }
-        if (drag != None || card || !song.tracks.empty()) return false;
+        if (listOpen()) { if (k == kKeyEscape) closeList(); return true; }
+        if (drag != None || card) return false;
         if (k == kKeyEnter && mod == 0) { // type lyrics from the first selected note on
             for (int i = 0; i < int(cur().size()); ++i) if (cur()[i].sel) { editLyric(i); return true; }
             return false;
@@ -781,19 +823,19 @@ protected:
         label(x, y, s.c_str(), c, size, align);
         fontFace(NANOVG_DEJAVU_SANS_TTF);
     }
-    float trackY(int i) const { return cardY() + 52 + i * 26; }
-    int shownTracks() const { return std::min(12, int(song.tracks.size())); }
-    void drawTracks() {
-        const float x = cardX(), y = cardY();
+    float rowY(int i) const { return kTop + 12 + 52 + i * 26; }
+    void drawList() {
+        const std::vector<Row> list = rows();
+        const float x = cardX(), y = kTop + 12;
         rect(0, 0, getWidth(), getHeight(), Color(16, 21, 24, 0.6f));
-        rect(x, y, kCardW, 66 + shownTracks() * 26, Color(48, 57, 63), 6);
-        label(x + 24, y + 28, "Which track do you want in this pattern?", Color(232, 237, 239), 16);
-        for (int i = 0; i < shownTracks(); ++i) {
-            const bool hot = mouseX >= x && mouseX < x + kCardW && mouseY >= trackY(i) && mouseY < trackY(i) + 26;
-            if (hot) rect(x + 12, trackY(i), kCardW - 24, 25, Color(70, 122, 110), 4);
-            const vr::Track& t = song.tracks[i];
-            words(x + 24, trackY(i) + 13, t.name.empty() ? "Track " + std::to_string(i + 1) : t.name, Color(232, 237, 239));
-            label(x + kCardW - 24, trackY(i) + 13, (std::to_string(t.notes.size()) + " notes").c_str(), Color(178, 190, 196), 12, ALIGN_RIGHT | ALIGN_MIDDLE);
+        rect(x, y, kCardW, 66 + list.size() * 26, Color(48, 57, 63), 6);
+        label(x + 24, y + 28, voiceMenu ? "Who should sing?" : "Which track do you want in this pattern?", Color(232, 237, 239), 16);
+        for (int i = 0; i < int(list.size()); ++i) {
+            const bool hot = mouseX >= x && mouseX < x + kCardW && mouseY >= rowY(i) && mouseY < rowY(i) + 26;
+            const bool now = voiceMenu && i < int(installed.size()) && installed[i].folder == voice.folder;
+            if (hot || now) rect(x + 12, rowY(i), kCardW - 24, 25, hot ? Color(70, 122, 110) : Color(62, 72, 79), 4);
+            words(x + 24, rowY(i) + 13, list[i].text, Color(232, 237, 239));
+            label(x + kCardW - 24, rowY(i) + 13, list[i].side.c_str(), Color(178, 190, 196), 12, ALIGN_RIGHT | ALIGN_MIDDLE);
         }
     }
     void button(const Button& b, const char* s, bool on, bool strong = false, float y = 8) {
@@ -941,7 +983,7 @@ protected:
         label(12, gb + kFoot / 2, !notYet ? status.c_str() : armed ? "Not in the pattern yet."
               : "Not in the pattern yet. Press \"Connect to FL\" first.",
               warn || notYet ? Color(244, 170, 110) : dim, 12);
-        if (!song.tracks.empty()) drawTracks();
+        if (listOpen()) drawList();
         if (card) drawCard();
     }
     DISTRHO_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(VocalRollUI)

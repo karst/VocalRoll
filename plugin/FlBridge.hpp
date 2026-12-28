@@ -283,7 +283,7 @@ public:
 };
 inline void sleepMs(int ms) { Sleep(DWORD(ms)); }
 
-enum Pick { PickNothing, PickSong, PickFolder, SaveUst, SaveVsqx };
+enum Pick { PickNothing, PickSong, PickFolder, SaveUst, SaveVsqx, PickZip };
 // The normal File Explorer window, set to choose a folder. Windows remembers the
 // last place per `kVoicebanks`, so it doesn't mix with FL's own file windows.
 inline bool pickFolder(HWND owner, const std::string& startIn, wchar_t* path, size_t size) {
@@ -334,15 +334,17 @@ inline std::string pickFile(Pick what, uintptr_t window, const std::string& star
     if (what == PickFolder) {
         ok = pickFolder(owner, startIn, path, 2048);
     } else {
+        const bool open = what == PickSong || what == PickZip;
         OPENFILENAMEW o = {};
         o.lStructSize = sizeof o;
         o.hwndOwner = owner;
         o.lpstrFile = path;
         o.nMaxFile = 2048;
-        o.lpstrFilter = what == PickSong ? L"UTAU and Vocaloid songs\0*.ust;*.vsqx;*.vpr\0" : what == SaveUst ? L"UTAU song\0*.ust\0" : L"Vocaloid 3 song\0*.vsqx\0";
+        o.lpstrTitle = what == PickZip ? L"Choose a UTAU voicebank ZIP" : nullptr;
+        o.lpstrFilter = what == PickZip ? L"Voicebank ZIP\0*.zip\0" : what == PickSong ? L"UTAU and Vocaloid songs\0*.ust;*.vsqx;*.vpr\0" : what == SaveUst ? L"UTAU song\0*.ust\0" : L"Vocaloid 3 song\0*.vsqx\0";
         o.lpstrDefExt = what == SaveUst ? L"ust" : what == SaveVsqx ? L"vsqx" : nullptr;
-        o.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST | (what == PickSong ? OFN_FILEMUSTEXIST : OFN_OVERWRITEPROMPT);
-        ok = what == PickSong ? GetOpenFileNameW(&o) : GetSaveFileNameW(&o);
+        o.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST | (open ? OFN_FILEMUSTEXIST : OFN_OVERWRITEPROMPT);
+        ok = open ? GetOpenFileNameW(&o) : GetSaveFileNameW(&o);
     }
     if (!ok) return "";
     std::string s(WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr, nullptr), 0);
@@ -387,9 +389,9 @@ public:
     void join() { if (t.joinable()) t.join(); }
 };
 inline void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
-enum Pick { PickNothing, PickSong, PickFolder, SaveUst, SaveVsqx };
+enum Pick { PickNothing, PickSong, PickFolder, SaveUst, SaveVsqx, PickZip };
 inline std::string pickFile(Pick what, unsigned long, const std::string&) { // the tests answer through the environment
-    static const char* const names[] = {"", "VR_SONG", "VR_FOLDER", "VR_UST", "VR_VSQX"};
+    static const char* const names[] = {"", "VR_SONG", "VR_FOLDER", "VR_UST", "VR_VSQX", "VR_ZIP"};
     const char* const v = std::getenv(names[what]);
     return v ? v : "";
 }

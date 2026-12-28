@@ -2,8 +2,14 @@
 // each syllable is and how it should be joined to the one before it.
 #pragma once
 #include "Text.hpp"
+#include "Zip.hpp"
 #include <cmath>
+#ifndef _WIN32
 #include <dirent.h>
+#include <sys/stat.h>
+#else
+#include <shlobj.h>
+#endif
 #include <map>
 #include <memory>
 
@@ -111,6 +117,13 @@ inline std::vector<float> trackPitch(const Sample& s) {
         const float a = f0[i - 1], b = f0[i], c = f0[i + 1];
         out[i] = std::max(std::min(a, b), std::min(std::max(a, b), c));
     }
+    for (size_t i = 0; i < out.size(); ++i) { // bridge gaps of up to 25 ms inside a vowel
+        if (out[i] > 0 || i == 0 || out[i - 1] <= 0) continue;
+        size_t e = i;
+        while (e < out.size() && out[e] <= 0) ++e;
+        if (e < out.size() && e - i <= 5 && std::abs(out[e] / out[i - 1] - 1) < 0.1f)
+            for (size_t k = i; k < e; ++k) out[k] = out[i - 1] + (out[e] - out[i - 1]) * float(k - i + 1) / float(e - i + 1);
+    }
     return out;
 }
 
@@ -136,12 +149,30 @@ inline void analyse(Sample& s) {
         for (int i = best; i <= std::min(n - 1, int(to)); ++i) if (sign * y[i] > sign * y[best]) best = i;
         return best;
     };
+    // The next pulse is where the sound looks most like the last one. Its highest
+    // peak alone may jump to another ripple, which would be heard as a click.
+    const auto mostAlike = [&](int m, double T) {
+        const int half = int(T / 2), lo = int(m + 0.85 * T), hi = int(m + 1.15 * T + 1), step = std::max(1, int(s.rate / 22050));
+        if (m - half < 0 || hi + half >= n) return int(m + T);
+        int best = int(m + T);
+        double top = -1;
+        for (int c = lo; c <= hi; ++c) {
+            double xy = 0, yy = 1e-12;
+            for (int i = -half; i <= half; i += step) { xy += y[m + i] * y[c + i]; yy += y[c + i] * y[c + i]; }
+            const double like = xy / std::sqrt(yy);
+            if (like > top) { top = like; best = c; }
+        }
+        return best;
+    };
     bool was = false;
+    int last = 0;
     for (double p = 0; p < n;) {
         const float hz = pitchAt(p);
         if (hz > 0) {
             const double T = s.rate / hz;
-            const int m = was ? strongest(p - 0.2 * T, p + 0.2 * T) : strongest(p, p + T);
+            const int m = was ? mostAlike(last, T) : strongest(p, p + T);
+            if (m >= n) break;
+            last = m;
             s.marks.push_back({float(m), float(T), true});
             p = std::max(m + T, p + 1);
         } else {
@@ -168,6 +199,87 @@ inline int keyFromName(const std::string& s) { // "C#4" -> 61 (UTAU calls MIDI 6
     return base[s[0] - 'A'] + sharp + 12 * (std::atoi(s.c_str() + 1 + sharp) + 1);
 }
 
+inline std::vector<std::string> foldersIn(const std::string& dir) {
+    std::vector<std::string> out;
+#ifdef _WIN32
+    WIN32_FIND_DATAW f;
+    const HANDLE h = FindFirstFileW(widen(dir + "/*").c_str(), &f);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do if ((f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && f.cFileName[0] != L'.') out.push_back(narrow(f.cFileName));
+    while (FindNextFileW(h, &f));
+    FindClose(h);
+#else
+    if (DIR* const d = opendir(dir.c_str())) {
+        while (const dirent* const e = readdir(d)) if (e->d_type == DT_DIR && e->d_name[0] != '.') out.push_back(e->d_name);
+        closedir(d);
+    }
+#endif
+    std::sort(out.begin(), out.end());
+    return out;
+}
+inline void makeFolder(const std::string& path) { // one level
+#ifdef _WIN32
+    CreateDirectoryW(widen(path).c_str(), nullptr);
+#else
+    mkdir(path.c_str(), 0755);
+#endif
+}
+
+// ---- voicebanks that came as a ZIP are unpacked here, one folder each
+inline std::string library() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH] = L"";
+    if (SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, buf) != S_OK) return "";
+    const std::string root = narrow(buf) + "/VocalRoll";
+#else
+    const char* const home = std::getenv("VR_LIBRARY");
+    const std::string root = home ? home : "/tmp/vocalroll-library";
+#endif
+    makeFolder(root);
+    makeFolder(root + "/Voicebanks");
+    return root + "/Voicebanks";
+}
+inline bool isZip(const std::string& path) { return path.size() > 4 && lower(path.substr(path.size() - 4)) == ".zip"; }
+
+// A name from inside a ZIP must stay inside the folder and be allowed by Windows.
+inline bool safeName(const std::string& n) {
+    if (n.empty() || n[0] == '/' || n.find_first_of(":*?\"<>|") != std::string::npos) return false;
+    for (unsigned char c : n) if (c < 32) return false;
+    for (size_t i = 0; i <= n.size();) {
+        const size_t e = std::min(n.find('/', i), n.size());
+        const std::string part = n.substr(i, e - i);
+        if (part == ".." || part == "." || (!part.empty() && (part.back() == '.' || part.back() == ' '))) return false;
+        i = e + 1;
+    }
+    return true;
+}
+// Unpacks once; after that the ZIP is no longer needed. Returns "" on failure.
+inline std::string unpack(const std::string& zipPath) {
+    const size_t cut = zipPath.find_last_of("/\\");
+    std::string stem = zipPath.substr(cut == std::string::npos ? 0 : cut + 1);
+    stem.resize(stem.size() - 4);
+    while (!stem.empty() && (stem.back() == '.' || stem.back() == ' ')) stem.pop_back();
+    const std::string root = library(), to = root + "/" + stem, mark = to + "/vocalroll-unpacked.txt";
+    if (root.empty() || stem.empty()) return "";
+    Bytes done, data;
+    const bool have = readFile(mark, done);
+    if (!readFile(zipPath, data, size_t(1) << 30)) return have ? to : "";
+    const std::string stamp = std::to_string(data.size());
+    if (have && std::string(done.begin(), done.end()) == stamp) return to;
+    const Zip zip(data);
+    makeFolder(to);
+    int files = 0;
+    std::string content;
+    for (const Zip::Entry& e : zip.entries) {
+        if (!safeName(e.name)) continue;
+        for (size_t p = e.name.find('/'); p != std::string::npos; p = e.name.find('/', p + 1)) makeFolder(to + "/" + e.name.substr(0, p));
+        if (e.name.back() == '/') continue;
+        if (!zip.read(e, content) || !saveFile(to + "/" + e.name, content)) return "";
+        ++files;
+    }
+    return files && saveFile(mark, stamp) ? to : "";
+}
+
 class Voicebank {
 public:
     std::string folder, name;
@@ -176,14 +288,16 @@ public:
 
     static std::shared_ptr<Voicebank> load(std::string folder) {
         std::shared_ptr<Voicebank> v(new Voicebank);
+        if (isZip(folder)) folder = unpack(folder);
+        if (folder.empty()) return v;
         while (folder.size() > 3 && (folder.back() == '/' || folder.back() == '\\')) folder.pop_back();
+        folder = mainFolder(folder);
         v->folder = folder;
         const size_t cut = folder.find_last_of("/\\");
         v->name = cut == std::string::npos ? folder : folder.substr(cut + 1);
         Bytes b;
-        if (readFile(folder + "/character.txt", b))
-            for (const std::string& l : lines(decodeText(b)))
-                if (lower(l).compare(0, 5, "name=") == 0 && !trim(l.substr(5)).empty()) v->name = trim(l.substr(5));
+        const std::string named = nameOf(folder);
+        if (!named.empty()) v->name = named;
         if (readFile(folder + "/prefix.map", b))
             for (const std::string& l : lines(decodeText(b))) {
                 const size_t t1 = l.find('\t'), t2 = t1 == std::string::npos ? t1 : l.find('\t', t1 + 1);
@@ -196,6 +310,24 @@ public:
         return v;
     }
 
+    // The folder with character.txt, which may be one or two levels down.
+    static std::string mainFolder(const std::string& folder, int depth = 0) {
+        Bytes b;
+        if (readFile(folder + "/character.txt", b) || readFile(folder + "/oto.ini", b)) return folder;
+        if (depth < 2) for (const std::string& d : foldersIn(folder)) {
+            const std::string f = mainFolder(folder + "/" + d, depth + 1);
+            if (readFile(f + "/character.txt", b)) return f;
+        }
+        return folder;
+    }
+    static std::string nameOf(const std::string& folder) {
+        Bytes b;
+        if (readFile(folder + "/character.txt", b))
+            for (const std::string& l : lines(decodeText(b)))
+                if (lower(l).compare(0, 5, "name=") == 0) return trim(l.substr(5));
+        return "";
+    }
+
     // The best sound for a lyric, given the vowel sung just before it ("" after a rest).
     const Oto* find(const std::string& lyric, const std::string& before, int key) const {
         std::vector<std::string> forms(1, lyric);
@@ -206,8 +338,8 @@ public:
         for (int plain = 0; plain < 2; ++plain) {
             const std::string pre = plain ? "" : prefix[key], suf = plain ? "" : suffix[key];
             if (plain && prefix[key].empty() && suffix[key].empty()) break;
-            // "a か" is か sung after an a; "- か" is か at the start of a phrase
-            for (const std::string& lead : {before.empty() ? std::string("- ") : before + " ", std::string(), std::string("- ")})
+            // "a か" is か sung after an a, "* あ" is あ after any vowel, "- か" starts a phrase
+            for (const std::string& lead : {before.empty() ? std::string("- ") : before + " ", before.empty() ? std::string("- ") : std::string("* "), std::string(), std::string("- ")})
                 for (const std::string& f : forms) {
                     const auto it = sounds.find(pre + lead + f + suf);
                     if (it != sounds.end()) return &it->second;
@@ -249,25 +381,7 @@ private:
                 sounds.insert(std::make_pair(stem, o));
             }
         if (depth >= 3) return;
-        for (const std::string& d : folders(dir)) scan(dir + "/" + d, depth + 1);
-    }
-    static std::vector<std::string> folders(const std::string& dir) {
-        std::vector<std::string> out;
-#ifdef _WIN32
-        WIN32_FIND_DATAW f;
-        const HANDLE h = FindFirstFileW(widen(dir + "/*").c_str(), &f);
-        if (h == INVALID_HANDLE_VALUE) return out;
-        do if ((f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && f.cFileName[0] != L'.') out.push_back(narrow(f.cFileName));
-        while (FindNextFileW(h, &f));
-        FindClose(h);
-#else
-        if (DIR* const d = opendir(dir.c_str())) {
-            while (const dirent* const e = readdir(d)) if (e->d_type == DT_DIR && e->d_name[0] != '.') out.push_back(e->d_name);
-            closedir(d);
-        }
-#endif
-        std::sort(out.begin(), out.end());
-        return out;
+        for (const std::string& d : foldersIn(dir)) scan(dir + "/" + d, depth + 1);
     }
 };
 

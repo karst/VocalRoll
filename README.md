@@ -9,7 +9,7 @@ playlist. FL Studio itself is not modified.
 - `installer/` – NSIS installer
 - `tests/` – tests that run without FL Studio
 
-It sings with UTAU voicebanks (Japanese CV and VCV), opens `.ust`, `.vsqx` and
+It sings with UTAU voicebanks (Japanese CV and VCV, as a folder or ZIP), opens `.ust`, `.vsqx` and
 `.vpr` songs, and saves patterns as `.ust` or Vocaloid 3 `.vsqx`. Vocaloid's own
 voices only work in Yamaha's software.
 
